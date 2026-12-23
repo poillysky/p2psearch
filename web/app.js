@@ -1285,13 +1285,14 @@ function startSearch(query, mode) {
           saveTabsNow();
         },
         onServerError: (d) => {
+          const busy = d?.status === 409;
           tab.state = "ERROR";
-          tab.error = d?.error || "未知错误";
+          tab.error = busy ? "已有搜索正在进行，请稍后重试。" : d?.error || "未知错误";
           tab.updatedAt = Date.now();
           if (activeTabId === tab.id) {
             hideToolbar();
-            tbody.innerHTML = emptyState("搜索失败", tab.error);
-            showToast(d?.status === 409 ? "已有搜索正在进行" : "搜索失败", true);
+            tbody.innerHTML = emptyState(busy ? "搜索进行中" : "搜索失败", tab.error);
+            showToast(busy ? "已有搜索正在进行" : "搜索失败", true);
           }
           renderTabs();
           saveTabsNow();

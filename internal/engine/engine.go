@@ -458,11 +458,11 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 	priority := e.app.PrioritySlice()
 	warmDeadline := time.Now().Add(searchWarmupBudget(wait))
 	if mode == ModeSmart || mode == ModeLocal {
-		e.ensureConnected(priority, "priority", warmDeadline)
+		e.ensureConnected(ctx, priority, "priority", warmDeadline)
 		// Widen the server pool up-front so the first search already reaches backups.
 		if mode == ModeSmart {
 			if backups := e.pickBackupServers(); len(backups) > 0 {
-				e.connectMany(backups, warmDeadline)
+				e.connectManyCtx(ctx, backups, warmDeadline)
 			}
 		}
 	}
@@ -602,7 +602,7 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 			)
 			enrichDeadline := time.Now().Add(enrichWarmupBudget(remain))
 			beforeTCP := e.connectedSet()
-			e.connectMany(fresh, enrichDeadline)
+			e.connectManyCtx(ctx, fresh, enrichDeadline)
 			markTried(fresh...)
 			for _, a := range e.connectedServerAddrs() {
 				if _, was := beforeTCP[a]; !was {
@@ -749,9 +749,11 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 }
 
 // acquireSearch takes the single-search lock. A foreground search preempts a
-// running background (watch) search instead of failing with ErrBusy; two
-// foreground searches still collide as before.
+// running background (watch) search; if another foreground search is just
+// unwinding (for example the browser aborted the previous SSE request) it
+// waits briefly instead of failing immediately with ErrBusy.
 func (e *Engine) acquireSearch(parent context.Context, background bool) (context.Context, error) {
+	deadline := time.Now().Add(6 * time.Second)
 	for {
 		if err := parent.Err(); err != nil {
 			return nil, err
@@ -765,17 +767,20 @@ func (e *Engine) acquireSearch(parent context.Context, background bool) (context
 			e.mu.Unlock()
 			return runCtx, nil
 		}
-		if background || !e.searchBackground {
+		if background {
 			e.mu.Unlock()
 			return nil, ErrBusy
 		}
 		cancel := e.cancelSearch
+		wasBackground := e.searchBackground
 		e.mu.Unlock()
-		if cancel != nil {
+		if wasBackground && cancel != nil {
 			cancel()
 		}
-		deadline := time.Now().Add(3 * time.Second)
 		for {
+			if err := parent.Err(); err != nil {
+				return nil, err
+			}
 			time.Sleep(40 * time.Millisecond)
 			e.mu.Lock()
 			if !e.searching {
@@ -1095,7 +1100,7 @@ func (e *Engine) connectedSet() map[string]struct{} {
 	return set
 }
 
-func (e *Engine) ensureConnected(addrs []string, label string, deadline time.Time) {
+func (e *Engine) ensureConnected(ctx context.Context, addrs []string, label string, deadline time.Time) {
 	connected := e.connectedSet()
 	missing := make([]string, 0, len(addrs))
 	for _, a := range addrs {
@@ -1111,7 +1116,7 @@ func (e *Engine) ensureConnected(addrs []string, label string, deadline time.Tim
 		return
 	}
 	e.log.Info("ensuring servers connected", "role", label, "missing", len(missing))
-	e.connectMany(missing, deadline)
+	e.connectManyCtx(ctx, missing, deadline)
 }
 
 // pickBackupServers returns unused backup addresses up to the MaxTotalServers
@@ -1461,8 +1466,17 @@ func enrichWarmupBudget(remain time.Duration) time.Duration {
 // the handshakes so callers see a populated pool. When deadline is set the wait
 // is capped by it; the zero value means "use the default window".
 func (e *Engine) connectMany(addrs []string, deadline time.Time) {
+	e.connectManyCtx(context.Background(), addrs, deadline)
+}
+
+// connectManyCtx is connectMany with cancellation: a slow TCP dial to a dead
+// server must not keep the search lock or block the caller past its budget.
+func (e *Engine) connectManyCtx(ctx context.Context, addrs []string, deadline time.Time) {
 	if len(addrs) == 0 {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	before := len(e.connectedServerAddrs())
 	attempted := make([]string, 0, len(addrs))
@@ -1490,7 +1504,11 @@ func (e *Engine) connectMany(addrs []string, deadline time.Time) {
 			e.log.Info("server connect started", "server", serverAddr)
 		}(addr)
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
 
 	// Wait briefly for handshakes. Prefer seeing *new* connections when widening.
 	window := 2 * time.Second
@@ -1503,9 +1521,19 @@ func (e *Engine) connectMany(addrs []string, deadline time.Time) {
 		}
 	}
 	waitedFull := true
+	allReturned := false
 	if window > 0 {
 		end := time.Now().Add(window)
 		for time.Now().Before(end) {
+			if ctx.Err() != nil {
+				waitedFull = false
+				break
+			}
+			select {
+			case <-done:
+				allReturned = true
+			default:
+			}
 			n := len(e.connectedServerAddrs())
 			if before == 0 && n > 0 {
 				waitedFull = false
@@ -1519,15 +1547,26 @@ func (e *Engine) connectMany(addrs []string, deadline time.Time) {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
+	if !allReturned {
+		select {
+		case <-done:
+			allReturned = true
+		default:
+		}
+	}
+	if ctx.Err() != nil {
+		waitedFull = false
+	}
 
-	// Record handshake outcomes. Only demote on a full wait — early exit means
-	// other servers may still be handshaking (don't punish high-Files like Sunrise).
+	// Record handshake outcomes. Only demote on a full wait after all Connect
+	// calls returned — early exit means other servers may still be handshaking
+	// (don't punish high-Files like Sunrise, and never punish a still-dialing peer).
 	if e.health != nil && len(attempted) > 0 {
 		ok := e.connectedSet()
 		for _, addr := range attempted {
 			if _, yes := ok[addr]; yes {
 				e.health.MarkOK(addr)
-			} else if waitedFull {
+			} else if waitedFull && allReturned {
 				e.health.MarkHandshakeTimeout(addr)
 				e.log.Info("server handshake timeout — demoted, will retry later", "server", addr)
 			}

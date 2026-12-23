@@ -12,7 +12,7 @@ docker compose up -d --build
 
 打开 http://localhost:8080
 
-Docker Hub 镜像：`poillysky/p2psearch:1.0.1`（linux/amd64）。
+Docker Hub 镜像：`poillysky/p2psearch:1.0.2`（linux/amd64）。
 
 ## API
 
