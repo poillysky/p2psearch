@@ -3,6 +3,7 @@ package goed2k
 import (
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goed2k/core/internal/logx"
@@ -12,20 +13,38 @@ import (
 
 var kadPeriodicPublishInterval = Minutes(30)
 
+const localOutboundCacheTTL = 5 * time.Minute
+
+var (
+	localIPv4Mu sync.Mutex
+	localIPv4   net.IP
+	localIPv4At time.Time
+)
+
 func localOutboundIPv4() net.IP {
-	c, err := net.DialTimeout("udp4", "8.8.8.8:53", 400*time.Millisecond)
-	if err != nil {
+	localIPv4Mu.Lock()
+	defer localIPv4Mu.Unlock()
+	if !localIPv4At.IsZero() && time.Since(localIPv4At) < localOutboundCacheTTL {
+		if localIPv4 == nil {
+			return nil
+		}
+		return append(net.IP(nil), localIPv4...)
+	}
+	var ip net.IP
+	if c, err := net.DialTimeout("udp4", "8.8.8.8:53", 400*time.Millisecond); err == nil {
+		if u, ok := c.LocalAddr().(*net.UDPAddr); ok {
+			if ip4 := u.IP.To4(); ip4 != nil {
+				ip = append(net.IP(nil), ip4...)
+			}
+		}
+		_ = c.Close()
+	}
+	localIPv4 = ip
+	localIPv4At = time.Now()
+	if ip == nil {
 		return nil
 	}
-	defer c.Close()
-	u, ok := c.LocalAddr().(*net.UDPAddr)
-	if !ok {
-		return nil
-	}
-	if ip4 := u.IP.To4(); ip4 != nil {
-		return ip4
-	}
-	return nil
+	return append(net.IP(nil), ip...)
 }
 
 func (s *Session) kadPublishEndpoint() protocol.Endpoint {
@@ -204,18 +223,14 @@ func (s *Session) maybePeriodicKadPublish(now int64) {
 	if !s.settings.EnableDHT || s.dhtTracker == nil {
 		return
 	}
-	ep := s.kadPublishEndpoint()
-	if !ep.Defined() {
-		return
-	}
 	s.mu.Lock()
-	lastEp := s.lastKadPublishEndpoint
 	lastAt := s.lastKadPeriodicPublishAt
 	s.mu.Unlock()
-
-	if !ep.Equal(lastEp) {
-		s.publishAllFinishedTransfersKAD(ep)
-		s.noteKadPublish(ep, now)
+	if lastAt != 0 && now-lastAt < kadPeriodicPublishInterval {
+		return
+	}
+	ep := s.kadPublishEndpoint()
+	if !ep.Defined() {
 		return
 	}
 	if lastAt == 0 {
@@ -224,9 +239,6 @@ func (s *Session) maybePeriodicKadPublish(now int64) {
 			s.lastKadPeriodicPublishAt = now
 		}
 		s.mu.Unlock()
-		return
-	}
-	if now-lastAt < kadPeriodicPublishInterval {
 		return
 	}
 	s.publishAllFinishedTransfersKAD(ep)

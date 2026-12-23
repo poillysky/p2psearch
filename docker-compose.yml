@@ -1,7 +1,7 @@
 services:
   p2psearch:
     build: .
-    image: poillysky/p2psearch:1.0.3
+    image: poillysky/p2psearch:1.0.4
     container_name: p2psearch
     ports:
       - "8080:8080"

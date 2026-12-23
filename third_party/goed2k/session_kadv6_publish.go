@@ -2,6 +2,7 @@ package goed2k
 
 import (
 	"net"
+	"sync"
 	"time"
 
 	"github.com/goed2k/core/internal/logx"
@@ -9,21 +10,36 @@ import (
 	kadv6proto "github.com/goed2k/core/protocol/kadv6"
 )
 
+var (
+	localIPv6Mu sync.Mutex
+	localIPv6   net.IP
+	localIPv6At time.Time
+)
+
 func localOutboundIPv6() net.IP {
-	c, err := net.DialTimeout("udp6", "[2001:4860:4860::8888]:53", 400*time.Millisecond)
-	if err != nil {
+	localIPv6Mu.Lock()
+	defer localIPv6Mu.Unlock()
+	if !localIPv6At.IsZero() && time.Since(localIPv6At) < localOutboundCacheTTL {
+		if localIPv6 == nil {
+			return nil
+		}
+		return append(net.IP(nil), localIPv6...)
+	}
+	var ip net.IP
+	if c, err := net.DialTimeout("udp6", "[2001:4860:4860::8888]:53", 400*time.Millisecond); err == nil {
+		if u, ok := c.LocalAddr().(*net.UDPAddr); ok {
+			if ip6 := u.IP.To16(); ip6 != nil && ip6.To4() == nil && !ip6.IsUnspecified() && !ip6.IsLoopback() {
+				ip = append(net.IP(nil), ip6...)
+			}
+		}
+		_ = c.Close()
+	}
+	localIPv6 = ip
+	localIPv6At = time.Now()
+	if ip == nil {
 		return nil
 	}
-	defer c.Close()
-	u, ok := c.LocalAddr().(*net.UDPAddr)
-	if !ok {
-		return nil
-	}
-	ip := u.IP.To16()
-	if ip == nil || ip.To4() != nil || ip.IsUnspecified() || ip.IsLoopback() {
-		return nil
-	}
-	return ip
+	return append(net.IP(nil), ip...)
 }
 
 // kadv6PublishEndpoint 返回用于 KADV6 发布源（TCP）的本机可达 IPv6 地址；绑定具体网卡时用监听地址，否则用出站 IPv6。
@@ -198,18 +214,14 @@ func (s *Session) maybePeriodicKadv6Publish(now int64) {
 	if !s.settings.EnableDHTv6 || s.dhtv6Tracker == nil {
 		return
 	}
-	tcpAddr := s.kadv6PublishEndpoint()
-	if tcpAddr == nil {
-		return
-	}
 	s.mu.Lock()
-	lastAddr := s.lastKadv6PublishTCPAddr
 	lastAt := s.lastKadv6PeriodicPublishAt
 	s.mu.Unlock()
-
-	if !kadv6PublishAddrsEqual(tcpAddr, lastAddr) {
-		s.publishAllFinishedTransfersKADV6(tcpAddr)
-		s.noteKadv6Publish(tcpAddr, now)
+	if lastAt != 0 && now-lastAt < kadPeriodicPublishInterval {
+		return
+	}
+	tcpAddr := s.kadv6PublishEndpoint()
+	if tcpAddr == nil {
 		return
 	}
 	if lastAt == 0 {
@@ -218,9 +230,6 @@ func (s *Session) maybePeriodicKadv6Publish(now int64) {
 			s.lastKadv6PeriodicPublishAt = now
 		}
 		s.mu.Unlock()
-		return
-	}
-	if now-lastAt < kadPeriodicPublishInterval {
 		return
 	}
 	s.publishAllFinishedTransfersKADV6(tcpAddr)

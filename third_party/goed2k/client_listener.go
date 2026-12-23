@@ -79,6 +79,12 @@ func (c *Client) SubscribeStatusBuffered(buffer int) (<-chan ClientStatusEvent, 
 }
 
 func (c *Client) emitStatusUpdate() {
+	c.listenersMu.Lock()
+	n := len(c.listeners)
+	c.listenersMu.Unlock()
+	if n == 0 {
+		return
+	}
 	event := ClientStatusEvent{
 		At:     time.Now(),
 		Status: c.Status(),

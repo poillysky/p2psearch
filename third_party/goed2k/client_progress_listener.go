@@ -88,6 +88,12 @@ func (c *Client) buildTransferProgressSnapshots() []TransferProgressSnapshot {
 }
 
 func (c *Client) emitTransferProgressUpdate(force bool) {
+	c.progressMu.Lock()
+	n := len(c.progressListeners)
+	c.progressMu.Unlock()
+	if n == 0 && !force {
+		return
+	}
 	current := c.buildTransferProgressSnapshots()
 	currentMap := make(map[protocol.Hash]TransferProgressSnapshot, len(current))
 	for _, snapshot := range current {

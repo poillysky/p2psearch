@@ -166,6 +166,7 @@ func (s *Session) maybePollServerGlobUDP(now int64) {
 			continue
 		}
 		s.probeServerUDP(sc.GetIdentifier(), addr, now)
+		sc.lastGlobUDPQuery = now
 	}
 }
 
@@ -185,6 +186,11 @@ func (s *Session) probeServerUDP(identifier string, addr *net.TCPAddr, now int64
 	s.mu.Lock()
 	if s.globUDPChallenge == nil {
 		s.globUDPChallenge = make(map[uint32]globUDPChallengeEntry)
+	}
+	for k, v := range s.globUDPChallenge {
+		if now-v.sentAt > 2*globUDPThrottleMs {
+			delete(s.globUDPChallenge, k)
+		}
 	}
 	s.globUDPChallenge[challenge] = globUDPChallengeEntry{identifier: identifier, sentAt: now}
 	s.mu.Unlock()
