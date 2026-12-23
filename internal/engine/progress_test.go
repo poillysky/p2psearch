@@ -18,6 +18,24 @@ func mustHash(t *testing.T, s string) protocol.Hash {
 	return h
 }
 
+func TestFinishSnapshotState(t *testing.T) {
+	cases := []struct {
+		in   ed2k.SearchState
+		want ed2k.SearchState
+	}{
+		{ed2k.SearchStateRunning, ed2k.SearchStateFinished},
+		{ed2k.SearchStateStopped, ed2k.SearchStateFinished},
+		{ed2k.SearchStateFailed, ed2k.SearchStateFailed},
+		{ed2k.SearchStateFinished, ed2k.SearchStateFinished},
+	}
+	for _, tc := range cases {
+		got := finishSnapshotState(ed2k.SearchSnapshot{State: tc.in}).State
+		if got != tc.want {
+			t.Fatalf("finishSnapshotState(%s) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+}
+
 // snapWith builds a running snapshot holding one hit per name, each with a
 // distinct hash and a sources count derived from the name length.
 func snapWith(t *testing.T, names ...string) ed2k.SearchSnapshot {

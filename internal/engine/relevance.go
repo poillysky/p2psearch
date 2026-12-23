@@ -8,13 +8,20 @@ import (
 
 const maxQueryRunes = 256
 
-// NormalizeQuery collapses full-width/zero-width spaces and repeated whitespace
-// so TCP/KAD tokenization sees a stable query.
+// NormalizeQuery folds full-width ASCII to half-width, collapses full-width /
+// zero-width spaces and repeated whitespace so TCP/KAD tokenization sees a
+// stable query.
 func NormalizeQuery(s string) string {
 	s = strings.Map(func(r rune) rune {
 		switch r {
-		case '\u3000', '\u00a0', '\u200b', '\u200c', '\u200d', '\ufeff':
+		case '\u3000', '\u00a0', '\u200b', '\u200c', '\u200d', '\ufeff', '\u202f', '\u205f':
 			return ' '
+		}
+		if r >= 0x2000 && r <= 0x200a {
+			return ' '
+		}
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
 		}
 		return r
 	}, s)

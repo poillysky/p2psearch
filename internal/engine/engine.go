@@ -524,6 +524,7 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 	markTried(globalTargets...)
 
 	// First pass: stream hits live; plateau early so enrich gets wall-clock.
+	canceled := false
 	snap = e.waitSearch(ctx, handle, wait, limit, onSnap, true)
 	if emitter.failed() {
 		_ = handle.Stop()
@@ -531,7 +532,12 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 	}
 	if ctx.Err() != nil {
 		_ = handle.Stop()
-		return SearchResponse{}, ctx.Err()
+		if opts.Background {
+			return SearchResponse{}, ctx.Err()
+		}
+		snap = handle.Snapshot()
+		snap.State = ed2k.SearchStateStopped
+		canceled = true
 	}
 
 	// Charset rotation: UTF-8 first (above). For CJK, also try GBK once — some
@@ -555,7 +561,7 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 	enrichPasses := 0
 	charsetsUsed := []string{"utf8"}
 	charsetIdx := 0
-	for pass := 0; pass < maxEnrichPasses; pass++ {
+	for pass := 0; pass < maxEnrichPasses && !canceled; pass++ {
 		remain := wait - time.Since(started)
 		if remain < 4*time.Second {
 			break
@@ -679,7 +685,14 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 		}
 		if ctx.Err() != nil {
 			_ = handle.Stop()
-			return SearchResponse{}, ctx.Err()
+			if opts.Background {
+				return SearchResponse{}, ctx.Err()
+			}
+			partial := handle.Snapshot()
+			partial.State = ed2k.SearchStateStopped
+			snap = mergeSearchSnapshots(prev, partial)
+			canceled = true
+			break
 		}
 		snap = mergeSearchSnapshots(prev, snap)
 		gained := len(snap.Results) - before
@@ -794,6 +807,21 @@ func (e *Engine) acquireSearch(parent context.Context, background bool) (context
 			e.mu.Unlock()
 		}
 	}
+}
+
+// CancelSearch stops the currently running foreground search. The search
+// returns whatever partial results it has with state STOPPED.
+func (e *Engine) CancelSearch() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.searching || e.searchBackground || e.cancelSearch == nil {
+		return false
+	}
+	e.cancelSearch()
+	return true
 }
 
 func (e *Engine) releaseSearch() {
@@ -927,6 +955,7 @@ func (e *Engine) waitSearch(ctx context.Context, handle ed2k.SearchHandle, budge
 			if len(latest.Results) >= len(snap.Results) {
 				snap = latest
 			}
+			snap = finishSnapshotState(snap)
 			report(snap)
 			break
 		}
@@ -955,6 +984,7 @@ func (e *Engine) waitSearch(ctx context.Context, handle ed2k.SearchHandle, budge
 				if len(latest.Results) >= len(snap.Results) {
 					snap = latest
 				}
+				snap = finishSnapshotState(snap)
 				report(snap)
 				return snap
 			}
@@ -980,11 +1010,22 @@ func (e *Engine) waitSearch(ctx context.Context, handle ed2k.SearchHandle, budge
 					if len(latest.Results) >= len(snap.Results) {
 						snap = latest
 					}
+					snap = finishSnapshotState(snap)
 					report(snap)
 					return snap
 				}
 			}
 		}
+	}
+	return snap
+}
+
+// finishSnapshotState marks a snapshot that ended because the wait budget,
+// result limit or plateau was reached as finished; only an explicit cancel
+// leaves the state as STOPPED.
+func finishSnapshotState(snap ed2k.SearchSnapshot) ed2k.SearchSnapshot {
+	if snap.State == ed2k.SearchStateRunning || snap.State == ed2k.SearchStateStopped {
+		snap.State = ed2k.SearchStateFinished
 	}
 	return snap
 }

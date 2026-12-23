@@ -23,11 +23,25 @@ type Server struct {
 	Engine  *engine.Engine
 	App     *config.App
 	Watches *engine.WatchManager
+	Jobs    *engine.JobManager
 	WebFS   fs.FS
 
 	mu              sync.RWMutex
 	rexHubCache     *rexHubSearchCache
 	rexHubCacheOnce sync.Once
+	jobsOnce        sync.Once
+}
+
+func (s *Server) jobManager() *engine.JobManager {
+	if s.Jobs != nil {
+		return s.Jobs
+	}
+	s.jobsOnce.Do(func() {
+		if s.Engine != nil {
+			s.Jobs = engine.NewJobManager(s.Engine, nil)
+		}
+	})
+	return s.Jobs
 }
 
 func (s *Server) Handler() http.Handler {
@@ -37,6 +51,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("GET /api/search", s.handleSearch)
 	mux.HandleFunc("GET /api/search/stream", s.handleSearchStream)
+	mux.HandleFunc("POST /api/search/stop", s.handleSearchStop)
+	mux.HandleFunc("POST /api/search/jobs", s.handleV1JobCreate)
+	mux.HandleFunc("GET /api/search/jobs", s.handleV1JobList)
+	mux.HandleFunc("GET /api/search/jobs/{id}", s.handleV1JobGet)
+	mux.HandleFunc("GET /api/search/jobs/{id}/results", s.handleV1JobResults)
+	mux.HandleFunc("GET /api/search/jobs/{id}/stream", s.handleV1JobStream)
+	mux.HandleFunc("POST /api/search/jobs/{id}/cancel", s.handleV1JobCancel)
+	mux.HandleFunc("POST /api/v1/search/jobs", s.requireAPIKey(s.handleV1JobCreate))
+	mux.HandleFunc("GET /api/v1/search/jobs", s.requireAPIKey(s.handleV1JobList))
+	mux.HandleFunc("GET /api/v1/search/jobs/{id}", s.requireAPIKey(s.handleV1JobGet))
+	mux.HandleFunc("GET /api/v1/search/jobs/{id}/results", s.requireAPIKey(s.handleV1JobResults))
+	mux.HandleFunc("GET /api/v1/search/jobs/{id}/stream", s.requireAPIKey(s.handleV1JobStream))
+	mux.HandleFunc("POST /api/v1/search/jobs/{id}/cancel", s.requireAPIKey(s.handleV1JobCancel))
 	mux.HandleFunc("GET /search", s.handleSearch)
 	mux.HandleFunc("GET /api/config", s.handleGetConfig)
 	mux.HandleFunc("PUT /api/config", s.handlePutConfig)
@@ -219,6 +246,10 @@ func searchErrorCode(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, engine.ErrBusy):
 		return http.StatusConflict
+	case errors.Is(err, engine.ErrJobNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, engine.ErrQueueFull):
+		return http.StatusTooManyRequests
 	case errors.Is(err, engine.ErrNotReady):
 		return http.StatusServiceUnavailable
 	default:
@@ -233,12 +264,41 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	query, opts := s.parseSearchQuery(r)
 
-	resp, err := s.Engine.Search(r.Context(), query, opts)
+	resp, err := s.runSyncSearch(r.Context(), query, opts, "legacy-sync")
 	if err != nil {
 		writeJSON(w, searchErrorCode(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSearchStop(w http.ResponseWriter, r *http.Request) {
+	if s.Engine == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "engine not started"})
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	}
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		id = strings.TrimSpace(r.URL.Query().Get("id"))
+	}
+	jm := s.jobManager()
+	if jm == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"stopped": s.Engine.CancelSearch()})
+		return
+	}
+	if id != "" {
+		_, stopped := jm.CancelJob(id)
+		writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped, "job_id": id})
+		return
+	}
+	activeID, stopped := jm.CancelActive()
+	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped, "job_id": activeID})
 }
 
 func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
@@ -273,6 +333,21 @@ func (s *Server) handleSearchStream(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": engine.ErrEmptyQuery.Error()})
 		return
 	}
+	jm := s.jobManager()
+	if jm == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": engine.ErrNotReady.Error()})
+		return
+	}
+	summary, err := jm.CreateJob(jobRequestFromOpts(query, opts), "legacy-stream")
+	if err != nil {
+		writeJSON(w, searchErrorCode(err), map[string]string{"error": err.Error()})
+		return
+	}
+	sub, err := jm.Subscribe(summary.ID)
+	if err != nil {
+		writeJSON(w, searchErrorCode(err), map[string]string{"error": err.Error()})
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
@@ -295,31 +370,68 @@ func (s *Server) handleSearchStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := send("open", map[string]any{
-		"query":    query,
-		"mode":     string(opts.Mode),
-		"wait_sec": int(opts.Wait / time.Second),
-		"limit":    opts.Limit,
+		"job_id":   sub.JobID,
+		"query":    sub.Query,
+		"mode":     sub.Mode,
+		"wait_sec": sub.WaitSec,
+		"limit":    sub.Limit,
 	}); err != nil {
 		return
 	}
-
-	resp, err := s.Engine.SearchStream(r.Context(), query, opts,
-		func(p engine.SearchProgress) error {
-			return send("results", p)
+	if len(sub.Results) > 0 {
+		_ = send("results", engine.SearchProgress{
+			Query:     sub.Query,
+			Phase:     sub.Phase,
+			Delta:     sub.Results,
+			Count:     sub.Count,
+			Limit:     sub.Limit,
+			ElapsedMs: sub.ElapsedMs,
 		})
-	if err != nil {
-		// The client hung up, or the search was aborted: the connection is gone,
-		// so there is nobody left to notify.
-		if errors.Is(err, context.Canceled) || errors.Is(err, io.ErrClosedPipe) {
+	}
+	if sub.Finished {
+		if sub.Err != nil {
+			_ = send("error", map[string]any{"error": sub.Err.Error(), "status": searchErrorCode(sub.Err)})
 			return
 		}
-		_ = send("error", map[string]any{
-			"error":  err.Error(),
-			"status": searchErrorCode(err),
-		})
+		if sub.Response != nil {
+			_ = send("done", *sub.Response)
+		}
 		return
 	}
-	_ = send("done", resp)
+	defer func() {
+		sub.Unsubscribe()
+		if sub.Source == "legacy-stream" {
+			jm.CancelIfUnwatched(sub.JobID)
+		}
+	}()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, ok := <-sub.Events:
+			if !ok {
+				return
+			}
+			switch ev.Type {
+			case "progress":
+				if ev.Progress != nil {
+					if err := send("results", *ev.Progress); err != nil {
+						return
+					}
+				}
+			case "done":
+				if ev.Status == engine.JobFailed {
+					_ = send("error", map[string]any{"error": ev.Error, "status": searchErrorCode(ev.Err)})
+					return
+				}
+				if ev.Response != nil {
+					_ = send("done", *ev.Response)
+				}
+				return
+			}
+		}
+	}
 }
 
 func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request) {

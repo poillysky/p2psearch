@@ -4108,3 +4108,35 @@ body.page-search:not(.page-watch) .search-shell .rex-select .rex-select-menu .re
 body.page-search:not(.page-watch) .search-shell .rex-select .rex-select-menu .rex-select-option:active {
   transform: none;
 }
+
+/* ---------- Quick stop button ---------- */
+
+body.page-search:not(.page-watch) .search-shell .stop-btn {
+  min-height: 40px;
+  padding: 0.3rem 0.8rem;
+  border: 1px solid rgba(224, 112, 112, 0.45);
+  background: transparent;
+  color: #f2b6b6;
+  box-shadow: none;
+}
+
+body.page-search:not(.page-watch) .search-shell .stop-btn:hover {
+  border-color: var(--err);
+  background: rgba(224, 112, 112, 0.1);
+  color: var(--err);
+}
+
+body.page-search:not(.page-watch) .search-shell .stop-btn:disabled {
+  opacity: 0.6;
+}
+
+body.page-search:not(.page-watch) .search-shell .stop-btn[hidden] {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  body.page-search:not(.page-watch) .search-shell .stop-btn {
+    width: 100%;
+    min-height: 44px;
+  }
+}

@@ -10,6 +10,8 @@ const HISTORY_KEY = "p2psearch.history.v1";
 const MAX_TABS = 8;
 const MAX_TAB_RESULTS = 800;
 const MAX_HISTORY = 15;
+const LIVE_MAX_ROWS = 80;
+const MAX_LIVE_RESULTS = 5000;
 
 let toastTimer;
 let searchDefaults = { wait: 25, limit: 0 };
@@ -17,7 +19,6 @@ let lastResults = [];
 let currentPage = 1;
 let offline115 = { enabled: false, configured: false, wp_path_id: "0", wp_path_name: "根目录" };
 let liveActive = false;      // tbody currently holds streaming rows, not a page
-let activeSearch = null;     // AbortController of the in-flight search
 let filterType = "all";
 let filterMinSources = 0;
 let filterSize = "all";
@@ -44,18 +45,22 @@ function setSearchModeValue(mode) {
 /* ---------- tabs & history persistence ---------- */
 
 function normalizeTab(t) {
+  const jobId = String(t.jobId || "");
+  let state = String(t.state || "");
+  if ((state === "RUNNING" || state === "QUEUED") && !jobId) state = "STOPPED";
   return {
     id: String(t.id),
     query: String(t.query || ""),
     mode: String(t.mode || "smart"),
     results: Array.isArray(t.results) ? t.results : [],
-    state: String(t.state || ""),
+    state,
     count: Number(t.count || 0),
     elapsed_ms: Number(t.elapsed_ms || 0),
     strategy: String(t.strategy || ""),
     diagnostics: t.diagnostics || null,
     error: String(t.error || ""),
     updatedAt: Number(t.updatedAt || Date.now()),
+    jobId,
   };
 }
 
@@ -81,8 +86,18 @@ function saveTabsNow() {
   clearTimeout(saveTimer);
   try {
     const slim = tabs.map((t) => ({
-      ...t,
+      id: t.id,
+      query: t.query,
+      mode: t.mode,
       results: Array.isArray(t.results) ? t.results.slice(0, MAX_TAB_RESULTS) : [],
+      state: t.state,
+      count: t.count,
+      elapsed_ms: t.elapsed_ms,
+      strategy: t.strategy,
+      diagnostics: t.diagnostics,
+      error: t.error,
+      updatedAt: t.updatedAt,
+      jobId: t.jobId || "",
     }));
     localStorage.setItem(TABS_KEY, JSON.stringify(slim));
     if (activeTabId) localStorage.setItem(ACTIVE_TAB_KEY, activeTabId);
@@ -150,7 +165,7 @@ function renderTabs() {
     .map((t) => {
       const active = t.id === activeTabId;
       const count = Array.isArray(t.results) ? t.results.length : t.count || 0;
-      const running = t.state === "RUNNING" ? " is-running" : "";
+      const running = t.state === "RUNNING" || t.state === "QUEUED" ? " is-running" : "";
       return `<div class="search-tab${active ? " is-active" : ""}${running}" role="tab" aria-selected="${active}" data-tab="${escapeHtml(t.id)}">
         <span class="tab-query" title="${escapeHtml(t.query)}">${escapeHtml(t.query)}</span>
         <span class="tab-count">${count}</span>
@@ -163,7 +178,10 @@ function renderTabs() {
 function restoreActiveTab() {
   const tab = activeTab();
   renderTabs();
-  if (!tab) return;
+  if (!tab) {
+    syncSearchControls();
+    return;
+  }
   lastResults = tab.results || [];
   $("q").value = tab.query || "";
   setSearchModeValue(tab.mode || "smart");
@@ -171,6 +189,11 @@ function restoreActiveTab() {
   liveActive = false;
   expandedClusters.clear();
   if (lastResults.length > 0) renderPage();
+  else if (tabIsBusy(tab)) {
+    hideToolbar();
+    tbody.innerHTML = skeletonRows(5);
+  }
+  syncSearchControls();
 }
 
 function renderTabEmpty(tab) {
@@ -193,7 +216,6 @@ function activateTab(id) {
   if (id === activeTabId) return;
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
-  if (activeSearch) activeSearch.abort();
   activeTabId = id;
   lastResults = tab.results || [];
   $("q").value = tab.query || "";
@@ -203,8 +225,12 @@ function activateTab(id) {
   expandedClusters.clear();
   renderTabs();
   saveTabsNow();
+  syncSearchControls();
   if (lastResults.length > 0) renderPage();
-  else {
+  else if (tabIsBusy(tab)) {
+    hideToolbar();
+    tbody.innerHTML = skeletonRows(5);
+  } else {
     hideToolbar();
     renderTabEmpty(tab);
   }
@@ -213,7 +239,8 @@ function activateTab(id) {
 function closeTab(id) {
   const idx = tabs.findIndex((t) => t.id === id);
   if (idx < 0) return;
-  if (activeSearch && activeTabId === id) activeSearch.abort();
+  const closing = tabs[idx];
+  cancelTabJob(closing);
   tabs.splice(idx, 1);
   if (activeTabId === id) {
     const next = tabs[Math.min(idx, tabs.length - 1)] || null;
@@ -238,6 +265,7 @@ function closeTab(id) {
       renderInitialEmpty();
     }
   }
+  syncSearchControls();
   renderTabs();
   saveTabsNow();
 }
@@ -579,17 +607,24 @@ function showLiveProgress(p) {
 // re-rendering (and without a flicker) while the search is running.
 function appendLiveRows(delta) {
   if (!delta || delta.length === 0) return;
-  if (!liveActive) {
-    tbody.innerHTML = "";
-    liveActive = true;
-  }
+  const wasLive = liveActive;
   const start = lastResults.length;
-  const html = [];
-  for (let i = 0; i < delta.length; i++) {
+  for (let i = 0; i < delta.length && lastResults.length < MAX_LIVE_RESULTS; i++) {
     lastResults.push(delta[i]);
-    html.push(rowHtml(delta[i], start + i, true));
   }
-  tbody.insertAdjacentHTML("beforeend", html.join(""));
+  if (!wasLive) {
+    liveActive = true;
+    const preview = lastResults.slice(0, LIVE_MAX_ROWS);
+    tbody.innerHTML = preview.map((r, i) => rowHtml(r, i, true)).join("");
+    return;
+  }
+  if (start >= LIVE_MAX_ROWS) return;
+  const chunk = delta.slice(0, LIVE_MAX_ROWS - start);
+  if (chunk.length === 0) return;
+  tbody.insertAdjacentHTML(
+    "beforeend",
+    chunk.map((r, i) => rowHtml(r, start + i, true)).join("")
+  );
 }
 
 function folderShortName(st) {
@@ -1100,13 +1135,65 @@ function renderResults(data) {
   renderPage();
 }
 
-function setSearchBusy(busy) {
-  btn.disabled = busy;
+function tabIsBusy(tab) {
+  return !!tab && (tab.state === "QUEUED" || tab.state === "RUNNING");
+}
+
+function syncSearchControls() {
+  const tab = activeTab();
+  const busy = tabIsBusy(tab);
+  btn.disabled = false;
   if (busy) btn.setAttribute("aria-busy", "true");
   else btn.removeAttribute("aria-busy");
-  btn.textContent = busy ? "搜索中…" : "搜索";
+  btn.textContent = busy ? "新搜索" : "搜索";
+  const stopBtn = $("stopBtn");
+  if (stopBtn) {
+    stopBtn.hidden = !busy;
+    stopBtn.disabled = false;
+    stopBtn.textContent = "停止";
+  }
   resultsPanel.setAttribute("aria-busy", busy ? "true" : "false");
 }
+
+function cancelTabJob(tab) {
+  if (!tab) return;
+  if (tab._ctrl) {
+    try {
+      tab._ctrl.abort();
+    } catch {
+      /* ignore */
+    }
+    tab._ctrl = null;
+  }
+  const id = tab.jobId;
+  tab.jobId = "";
+  if (id && tabIsBusy(tab)) {
+    fetch(`/api/search/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }).catch(() => {});
+  }
+}
+
+$("stopBtn").addEventListener("click", async () => {
+  const tab = activeTab();
+  if (!tab || !tabIsBusy(tab)) return;
+  tab.stopRequested = true;
+  const stopBtn = $("stopBtn");
+  if (stopBtn) {
+    stopBtn.disabled = true;
+    stopBtn.textContent = "停止中…";
+  }
+  try {
+    if (tab.jobId) {
+      const res = await fetch(`/api/search/jobs/${encodeURIComponent(tab.jobId)}/cancel`, { method: "POST" });
+      if (!res.ok) throw new Error("cancel failed");
+    } else if (tab._ctrl) {
+      tab._ctrl.abort();
+      if (tabs.includes(tab) && tab.stopRequested) finalizeStoppedTab(tab);
+    }
+  } catch {
+    if (tab._ctrl) tab._ctrl.abort();
+    if (tabs.includes(tab) && tab.stopRequested) finalizeStoppedTab(tab);
+  }
+});
 
 function parseSSEFrame(raw) {
   let event = "message";
@@ -1132,12 +1219,10 @@ function parseSSEFrame(raw) {
 // split across two reads from being missed.
 const SSE_FRAME_SEP = /\r?\n\r?\n/;
 
-// streamSearch drives /api/search/stream. It reads the response body as it
-// arrives, so hits show up while the search is still querying servers/KAD.
-async function streamSearch(query, opts) {
-  const { wait, limit, mode, signal, onProgress, onDone, onServerError } = opts;
-  const qs = `q=${encodeURIComponent(query)}&wait=${wait}&limit=${limit}&mode=${encodeURIComponent(mode || "smart")}`;
-  const res = await fetch(`/api/search/stream?${qs}`, {
+// readJobStream subscribes to a search job's SSE stream and dispatches each
+// frame. Returns true when a terminal (done/error) event was seen.
+async function readJobStream(jobId, signal, onEvent) {
+  const res = await fetch(`/api/search/jobs/${encodeURIComponent(jobId)}/stream`, {
     headers: { Accept: "text/event-stream" },
     signal,
   });
@@ -1149,81 +1234,359 @@ async function streamSearch(query, opts) {
     } catch {
       /* non-JSON error body */
     }
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
   }
   if (!res.body || typeof res.body.getReader !== "function") {
-    return streamSearchFallback(query, opts);
+    // Fallback for browsers without streaming fetch.
+    const r = await fetch(`/api/search/jobs/${encodeURIComponent(jobId)}`, { signal });
+    const d = await r.json();
+    if (!r.ok) {
+      const err = new Error(d.error || `${r.status} ${r.statusText}`);
+      err.status = r.status;
+      throw err;
+    }
+    if (d.status === "failed") {
+      onEvent("error", { status: d.status, error: d.error || "搜索失败" });
+    } else {
+      const rr = await fetch(`/api/search/jobs/${encodeURIComponent(jobId)}/results`, { signal });
+      const results = await rr.json();
+      onEvent("done", {
+        job_id: jobId,
+        status: d.status,
+        response: {
+          query: d.query,
+          mode: d.mode,
+          state: d.status === "canceled" ? "STOPPED" : "FINISHED",
+          count: results.count ?? (results.results || []).length,
+          limit: d.limit,
+          elapsed_ms: d.elapsed_ms,
+          results: results.results || [],
+          strategy: d.strategy,
+          diagnostics: d.diagnostics,
+          error: d.error || "",
+        },
+      });
+    }
+    return true;
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
   let finished = false;
-
+  const handle = (raw) => {
+    const frame = parseSSEFrame(raw);
+    if (!frame) return;
+    if (frame.event === "open" || frame.event === "progress") {
+      onEvent(frame.event, frame.data);
+    } else if (frame.event === "done") {
+      finished = true;
+      onEvent("done", frame.data);
+    } else if (frame.event === "error") {
+      finished = true;
+      onEvent("error", frame.data);
+    }
+  };
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
     buf += decoder.decode(value, { stream: true });
     let m;
     while ((m = SSE_FRAME_SEP.exec(buf)) !== null) {
-      const frame = parseSSEFrame(buf.slice(0, m.index));
+      handle(buf.slice(0, m.index));
       buf = buf.slice(m.index + m[0].length);
-      if (!frame) continue;
-      if (frame.event === "results") onProgress?.(frame.data);
-      else if (frame.event === "done") {
-        finished = true;
-        onDone?.(frame.data);
-      } else if (frame.event === "error") {
-        finished = true;
-        onServerError?.(frame.data);
-      }
     }
   }
+  if (buf.trim()) handle(buf);
   return finished;
 }
 
-// streamSearchFallback keeps old browsers (and any client without streaming
-// fetch) working against the original buffered endpoint.
-async function streamSearchFallback(query, opts) {
-  const { wait, limit, mode, signal, onDone, onServerError } = opts;
-  const qs = `q=${encodeURIComponent(query)}&wait=${wait}&limit=${limit}&mode=${encodeURIComponent(mode || "smart")}`;
-  const res = await fetch(`/api/search?${qs}`, { signal });
-  let data = {};
-  try {
-    data = await res.json();
-  } catch {
-    /* ignore */
+function applyJobDone(tab, data) {
+  const resp = data?.response || data || {};
+  const results = Array.isArray(resp.results) ? resp.results : tab.results || [];
+  const stoppedByUser = !!tab.stopRequested || data?.status === "canceled";
+  tab.stopRequested = false;
+  tab.jobId = "";
+  tab._ctrl = null;
+  tab.results = results;
+  tab.state = resp.state || (data?.status === "canceled" ? "STOPPED" : "FINISHED");
+  tab.count = resp.count ?? results.length;
+  tab.elapsed_ms = resp.elapsed_ms ?? tab.elapsed_ms;
+  tab.strategy = resp.strategy || "";
+  tab.diagnostics = resp.diagnostics || null;
+  tab.error = resp.error || "";
+  tab.updatedAt = Date.now();
+  if (activeTabId === tab.id) {
+    lastResults = results;
+    liveActive = false;
+    renderResults(resp);
+    if (stoppedByUser) {
+      showToast(resp.count > 0 ? `已停止搜索 · ${resp.count} 条` : "已停止搜索");
+    } else if (resp.count > 0) {
+      showToast(`搜索完成 · ${resp.count} 条 · ${resp.elapsed_ms} ms`);
+    } else {
+      showToast("没有匹配结果", true);
+    }
   }
-  if (!res.ok) {
-    onServerError?.({ error: data.error || res.statusText, status: res.status });
-    return true;
+  renderTabs();
+  saveTabsNow();
+  syncSearchControls();
+  refreshStatus();
+}
+
+function applyJobError(tab, data) {
+  const busy = data?.status === 409;
+  const stoppedByUser = !!tab.stopRequested;
+  tab.stopRequested = false;
+  tab.jobId = "";
+  tab._ctrl = null;
+  if (stoppedByUser) {
+    tab.state = "STOPPED";
+    tab.error = "";
+  } else {
+    tab.state = "ERROR";
+    const full = data?.status === 429;
+    tab.error = busy
+      ? "已有搜索正在进行，请稍后重试。"
+      : full
+        ? "搜索队列已满，请稍后重试。"
+        : data?.error || "未知错误";
   }
-  onDone?.(data);
-  return true;
+  tab.updatedAt = Date.now();
+  if (activeTabId === tab.id) {
+    liveActive = false;
+    if (stoppedByUser) {
+      if ((tab.results || []).length > 0) {
+        renderResults({
+          results: tab.results,
+          state: "STOPPED",
+          count: tab.results.length,
+          elapsed_ms: tab.elapsed_ms,
+        });
+      } else {
+        hideToolbar();
+        tbody.innerHTML = emptyState("已停止搜索", "未找到结果前已手动停止。");
+      }
+      showToast("已停止搜索");
+    } else {
+      hideToolbar();
+      tbody.innerHTML = emptyState(busy ? "搜索进行中" : "搜索失败", tab.error);
+      showToast(busy ? "已有搜索正在进行" : "搜索失败", true);
+    }
+  }
+  renderTabs();
+  saveTabsNow();
+  syncSearchControls();
+  refreshStatus();
+}
+
+function finalizeStoppedTab(tab) {
+  if (!tab) return;
+  tab.stopRequested = false;
+  tab.jobId = "";
+  tab._ctrl = null;
+  tab.state = "STOPPED";
+  tab.error = "";
+  tab.count = (tab.results || []).length;
+  tab.updatedAt = Date.now();
+  if (activeTabId === tab.id) {
+    liveActive = false;
+    if ((tab.results || []).length > 0) {
+      renderResults({
+        results: tab.results,
+        state: "STOPPED",
+        count: tab.results.length,
+        elapsed_ms: tab.elapsed_ms,
+      });
+    } else {
+      hideToolbar();
+      tbody.innerHTML = emptyState("已停止搜索", "未找到结果前已手动停止。");
+    }
+    showToast("已停止搜索");
+  }
+  renderTabs();
+  saveTabsNow();
+  syncSearchControls();
+  refreshStatus();
+}
+
+function attachJobStream(tab, attempt = 0) {
+  const jobId = tab.jobId;
+  if (!jobId) return;
+  const ctrl = new AbortController();
+  tab._ctrl = ctrl;
+  let firstProgress = true;
+  const stillSame = () => tab.jobId === jobId && tabs.includes(tab);
+
+  (async () => {
+    try {
+      const finished = await readJobStream(jobId, ctrl.signal, (event, payload) => {
+        if (!stillSame()) return;
+        if (event === "open") {
+          if (payload?.status) {
+            tab.state = payload.status === "queued" ? "QUEUED" : "RUNNING";
+            renderTabs();
+            syncSearchControls();
+          }
+          return;
+        }
+        if (event === "progress") {
+          const p = payload || {};
+          const delta = Array.isArray(p.delta) ? p.delta : [];
+          if (firstProgress) {
+            firstProgress = false;
+            tab.results = delta.slice();
+            if (activeTabId === tab.id) {
+              lastResults = tab.results;
+              liveActive = delta.length > 0;
+              if (delta.length > 0) {
+                tbody.innerHTML = tab.results
+                  .slice(0, LIVE_MAX_ROWS)
+                  .map((r, i) => rowHtml(r, i, true))
+                  .join("");
+              }
+            }
+          } else if (delta.length > 0) {
+            if (activeTabId === tab.id) {
+              appendLiveRows(delta);
+            } else {
+              for (let i = 0; i < delta.length && tab.results.length < MAX_LIVE_RESULTS; i++) {
+                tab.results.push(delta[i]);
+              }
+            }
+          }
+          tab.count = p.count ?? tab.results.length;
+          tab.elapsed_ms = p.elapsed_ms ?? tab.elapsed_ms;
+          tab.strategy = p.strategy || tab.strategy;
+          tab.state = p.status === "queued" ? "QUEUED" : "RUNNING";
+          tab.updatedAt = Date.now();
+          if (activeTabId === tab.id) showLiveProgress({ ...p, count: tab.count });
+          renderTabs();
+          saveTabsSoon();
+        } else if (event === "done") {
+          applyJobDone(tab, payload);
+        } else if (event === "error") {
+          applyJobError(tab, payload);
+        }
+      });
+      if (finished) return;
+      if (!stillSame()) return;
+      if (tab.stopRequested) {
+        finalizeStoppedTab(tab);
+        return;
+      }
+      if (attempt < 3) {
+        setTimeout(() => {
+          if (stillSame() && !tab.stopRequested) attachJobStream(tab, attempt + 1);
+        }, 800);
+        return;
+      }
+      // Stream closed without a terminal event: keep whatever arrived.
+      tab.jobId = "";
+      tab._ctrl = null;
+      tab.state = "STOPPED";
+      tab.count = tab.results.length;
+      tab.updatedAt = Date.now();
+      if (activeTabId === tab.id) {
+        lastResults = tab.results;
+        liveActive = false;
+        if (tab.results.length > 0) {
+          renderResults({ results: tab.results, state: "STOPPED", count: tab.results.length, elapsed_ms: tab.elapsed_ms });
+        } else {
+          hideToolbar();
+          tbody.innerHTML = emptyState("已停止搜索", "连接中断，未找到结果。");
+        }
+      }
+      renderTabs();
+      saveTabsNow();
+      syncSearchControls();
+    } catch (err) {
+      if (err?.name === "AbortError" || !stillSame()) return;
+      if (err?.status === 404) {
+        tab.jobId = "";
+        tab._ctrl = null;
+        tab.state = tab.stopRequested ? "STOPPED" : "ERROR";
+        tab.error = tab.stopRequested ? "" : "搜索任务不存在或已过期。";
+        tab.stopRequested = false;
+        tab.updatedAt = Date.now();
+        if (activeTabId === tab.id) {
+          liveActive = false;
+          if ((tab.results || []).length > 0) {
+            renderResults({ results: tab.results, state: tab.state, count: tab.results.length, elapsed_ms: tab.elapsed_ms });
+          } else {
+            hideToolbar();
+            renderTabEmpty(tab);
+          }
+        }
+        renderTabs();
+        saveTabsNow();
+        syncSearchControls();
+        return;
+      }
+      if (attempt < 3 && !tab.stopRequested) {
+        setTimeout(() => {
+          if (stillSame() && !tab.stopRequested) attachJobStream(tab, attempt + 1);
+        }, 800);
+        return;
+      }
+      applyJobError(tab, { error: err.message || String(err) });
+    }
+  })();
 }
 
 /* ---------- search execution ---------- */
 
+function resumeActiveJobs() {
+  for (const tab of tabs) {
+    if (tab.jobId && tabIsBusy(tab) && !tab._ctrl) {
+      attachJobStream(tab, 0);
+    }
+  }
+  syncSearchControls();
+}
+
 function startSearch(query, mode) {
   query = String(query || "").trim();
   if (!query) return;
-  if (activeSearch) activeSearch.abort();
+
+  // Abort any previous tab still waiting for its job id; tabs that already
+  // have a job id are cancelled by the backend when the new web job is created
+  // and receive a normal "canceled" done event with their partial results.
+  for (const t of tabs) {
+    if (tabIsBusy(t) && !t.jobId && t._ctrl) {
+      try {
+        t._ctrl.abort();
+      } catch {
+        /* ignore */
+      }
+      t._ctrl = null;
+      t.state = "STOPPED";
+      t.updatedAt = Date.now();
+    }
+  }
 
   const tab = {
     id: "t" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     query,
     mode: mode || "smart",
     results: [],
-    state: "RUNNING",
+    state: "QUEUED",
     count: 0,
     elapsed_ms: 0,
     strategy: "",
     diagnostics: null,
     error: "",
     updatedAt: Date.now(),
+    jobId: "",
   };
   tabs.push(tab);
-  if (tabs.length > MAX_TABS) tabs = tabs.slice(tabs.length - MAX_TABS);
+  if (tabs.length > MAX_TABS) {
+    const dropped = tabs.slice(0, tabs.length - MAX_TABS);
+    dropped.forEach((t) => cancelTabJob(t));
+    tabs = tabs.slice(tabs.length - MAX_TABS);
+  }
   activeTabId = tab.id;
   lastResults = tab.results;
   currentPage = 1;
@@ -1234,102 +1597,60 @@ function startSearch(query, mode) {
   pushHistory(query);
   renderTabs();
   saveTabsSoon();
-
-  const ctrl = new AbortController();
-  activeSearch = ctrl;
-  setSearchBusy(true);
+  syncSearchControls();
   hideToolbar();
   tbody.innerHTML = skeletonRows(5);
 
   const wait = Math.min(searchDefaults.wait || 25, 30);
   const limit = searchDefaults.limit > 0 ? searchDefaults.limit : 0;
+  const createCtrl = new AbortController();
+  tab._ctrl = createCtrl;
 
   (async () => {
     try {
-      const finished = await streamSearch(query, {
-        wait,
-        limit,
-        mode: tab.mode,
-        signal: ctrl.signal,
-        onProgress: (p) => {
-          if (activeTabId !== tab.id) return;
-          appendLiveRows(p.delta);
-          showLiveProgress(p);
-          tab.count = p.count ?? tab.results.length;
-          tab.elapsed_ms = p.elapsed_ms ?? tab.elapsed_ms;
-          tab.strategy = p.strategy || tab.strategy;
-          tab.updatedAt = Date.now();
-          renderTabs();
-          saveTabsSoon();
-        },
-        onDone: (resp) => {
-          const results = Array.isArray(resp.results) ? resp.results : [];
-          tab.results = results;
-          tab.state = resp.state || "FINISHED";
-          tab.count = resp.count ?? results.length;
-          tab.elapsed_ms = resp.elapsed_ms ?? tab.elapsed_ms;
-          tab.strategy = resp.strategy || "";
-          tab.diagnostics = resp.diagnostics || null;
-          tab.error = resp.error || "";
-          tab.updatedAt = Date.now();
-          if (activeTabId === tab.id) {
-            lastResults = results;
-            renderResults(resp);
-            if (resp.count > 0) {
-              showToast(`搜索完成 · ${resp.count} 条 · ${resp.elapsed_ms} ms`);
-            } else {
-              showToast("没有匹配结果", true);
-            }
-          }
-          renderTabs();
-          saveTabsNow();
-        },
-        onServerError: (d) => {
-          const busy = d?.status === 409;
-          tab.state = "ERROR";
-          tab.error = busy ? "已有搜索正在进行，请稍后重试。" : d?.error || "未知错误";
-          tab.updatedAt = Date.now();
-          if (activeTabId === tab.id) {
-            hideToolbar();
-            tbody.innerHTML = emptyState(busy ? "搜索进行中" : "搜索失败", tab.error);
-            showToast(busy ? "已有搜索正在进行" : "搜索失败", true);
-          }
-          renderTabs();
-          saveTabsNow();
-        },
+      const res = await fetch("/api/search/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, mode: tab.mode, wait_sec: wait, limit }),
+        signal: createCtrl.signal,
       });
-      if (finished === false && liveActive && activeTabId === tab.id) {
-        // The stream closed without a terminal event; keep what we already have.
-        tab.results = lastResults;
-        tab.state = "STOPPED";
-        tab.updatedAt = Date.now();
-        renderResults({ results: lastResults, state: "STOPPED" });
-        renderTabs();
-        saveTabsNow();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        /* ignore */
       }
-    } catch (err) {
-      if (err?.name === "AbortError") {
-        tab.state = "STOPPED";
-        tab.updatedAt = Date.now();
-        saveTabsSoon();
+      if (!res.ok) {
+        applyJobError(tab, { status: res.status, error: data.error || res.statusText || "未知错误" });
         return;
       }
-      tab.state = "ERROR";
-      tab.error = err.message || String(err);
+      const jobId = data.id || data.job_id || "";
+      if (!jobId) {
+        applyJobError(tab, { error: "服务端未返回任务 ID" });
+        return;
+      }
+      if (!tabs.includes(tab)) {
+        fetch(`/api/search/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }).catch(() => {});
+        return;
+      }
+      if (tab.stopRequested) {
+        fetch(`/api/search/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }).catch(() => {});
+      }
+      tab.jobId = jobId;
+      tab.state = data.status === "running" ? "RUNNING" : "QUEUED";
       tab.updatedAt = Date.now();
-      if (activeTabId === tab.id) {
-        hideToolbar();
-        tbody.innerHTML = emptyState("搜索失败", tab.error);
-        showToast("搜索失败", true);
-      }
       renderTabs();
-      saveTabsNow();
-    } finally {
-      if (activeSearch === ctrl) {
-        activeSearch = null;
-        setSearchBusy(false);
-        refreshStatus();
+      saveTabsSoon();
+      syncSearchControls();
+      attachJobStream(tab, 0);
+    } catch (err) {
+      if (err?.name === "AbortError" || !tabs.includes(tab)) {
+        if (err?.name === "AbortError" && tabs.includes(tab) && tab.stopRequested) {
+          finalizeStoppedTab(tab);
+        }
+        return;
       }
+      applyJobError(tab, { error: err.message || String(err) });
     }
   })();
 }
@@ -1347,12 +1668,17 @@ function init() {
   loadHistory();
   loadTabs();
   restoreActiveTab();
+  resumeActiveJobs();
+  syncSearchControls();
   renderHistory();
   updateFilterBadge();
   loadDefaults().then(() => {
     const tab = activeTab();
     if (activeTabId && lastResults.length > 0) {
       renderPage();
+    } else if (tab && tabIsBusy(tab)) {
+      hideToolbar();
+      tbody.innerHTML = skeletonRows(5);
     } else if (tab) {
       renderTabEmpty(tab);
     } else {

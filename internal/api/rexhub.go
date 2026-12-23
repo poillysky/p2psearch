@@ -331,7 +331,7 @@ func (s *Server) handleRexHubSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	if needFetch {
 		opts.Limit = fetchLimit
-		resp, err := s.Engine.Search(r.Context(), keyword, opts)
+		resp, err := s.runSyncSearch(r.Context(), keyword, opts, "rexhub")
 		if err != nil {
 			status := searchErrorCode(err)
 			if errors.Is(err, engine.ErrModeUnavailable) {

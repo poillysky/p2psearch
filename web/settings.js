@@ -240,6 +240,15 @@ function updateApiSample() {
   const base = window.location.origin;
   const key = $("apiKeyValue")?.value.trim() || "<API Key>";
   el.textContent =
+    `# 1. 创建异步搜索任务\n` +
+    `curl -s -X POST "${base}/api/v1/search/jobs" \\\n` +
+    `  -H "X-API-Key: ${key}" -H "Content-Type: application/json" \\\n` +
+    `  -d '{"query":"ubuntu","mode":"smart","wait_sec":15,"limit":50}'\n\n` +
+    `# 2. 查询状态 / 结果 / 取消（把 {id} 换成返回的 job_id）\n` +
+    `curl -s "${base}/api/v1/search/jobs/{id}" -H "X-API-Key: ${key}"\n` +
+    `curl -s "${base}/api/v1/search/jobs/{id}/results" -H "X-API-Key: ${key}"\n` +
+    `curl -s -X POST "${base}/api/v1/search/jobs/{id}/cancel" -H "X-API-Key: ${key}"\n\n` +
+    `# 3. 或直接用 RexHub 同步聚合接口\n` +
     `curl -s "${base}/api/rexhub/search?keyword=ubuntu&page=1&page_size=20&mode=smart&wait=10" \\\n` +
     `  -H "X-API-Key: ${key}"`;
 }

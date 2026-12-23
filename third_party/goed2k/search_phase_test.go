@@ -17,6 +17,9 @@ func TestPickKadKeywords(t *testing.T) {
 		{"keeps 2-char and drops dupes", "4k movie movie", []string{"movie", "4k"}},
 		{"caps at five", "alpha bravo charlie delta echo foxtrot", []string{"charlie", "foxtrot", "alpha", "bravo", "delta"}},
 		{"cjk tokens kept", "体检 报告", []string{"体检", "报告"}},
+		{"cjk punctuation splits", "体检，报告", []string{"体检", "报告"}},
+		{"drops english stopwords", "the movie", []string{"movie"}},
+		{"keeps single stopword", "the", []string{"the"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

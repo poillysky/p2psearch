@@ -62,7 +62,9 @@ func main() {
 	defer watches.Close()
 
 	var webFS fs.FS = web.FS
-	srv := &api.Server{Engine: eng, App: &app, Watches: watches, WebFS: webFS}
+	jobs := engine.NewJobManager(eng, log)
+	defer jobs.Close()
+	srv := &api.Server{Engine: eng, App: &app, Watches: watches, Jobs: jobs, WebFS: webFS}
 	httpServer := &http.Server{
 		Addr:              app.HTTPAddr,
 		Handler:           srv.Handler(),

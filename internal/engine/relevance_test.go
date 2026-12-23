@@ -9,6 +9,9 @@ func TestNormalizeQuery(t *testing.T) {
 	if got, want := NormalizeQuery("  ubuntu\u3000 24.04 \t "), "ubuntu 24.04"; got != want {
 		t.Fatalf("NormalizeQuery = %q, want %q", got, want)
 	}
+	if got, want := NormalizeQuery("ＵＢＵＮＴＵ　２４．０４\u200b"), "UBUNTU 24.04"; got != want {
+		t.Fatalf("NormalizeQuery full-width = %q, want %q", got, want)
+	}
 }
 
 func TestRankResultsPrefersExactAndAllTokens(t *testing.T) {

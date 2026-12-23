@@ -12,7 +12,7 @@ docker compose up -d --build
 
 打开 http://localhost:8080
 
-Docker Hub 镜像：`poillysky/p2psearch:1.0.2`（linux/amd64）。
+Docker Hub 镜像：`poillysky/p2psearch:1.0.3`（linux/amd64）。
 
 ## API
 
@@ -23,6 +23,17 @@ Docker Hub 镜像：`poillysky/p2psearch:1.0.2`（linux/amd64）。
 | `GET /api/diagnostics` | 网络端口、服务器明细、最近一次搜索诊断（含各服务器原始返回条数） |
 | `GET /api/search?q=关键词&limit=50&wait=15` | 阻塞搜索 |
 | `GET /api/search/stream?...` | SSE 流式搜索（实时追加结果） |
+| `POST /api/search/jobs` | 创建异步搜索任务（网页端使用，新任务会取消旧网页任务） |
+| `GET /api/search/jobs/{id}` | 查询任务状态 |
+| `GET /api/search/jobs/{id}/results` | 获取任务结果 |
+| `GET /api/search/jobs/{id}/stream` | 订阅任务 SSE（支持断线回放） |
+| `POST /api/search/jobs/{id}/cancel` | 取消任务并保留部分结果 |
+| `POST /api/v1/search/jobs` | 创建外部异步任务（需 API Key） |
+| `GET /api/v1/search/jobs` | 任务列表（支持 status / query 过滤，需 API Key） |
+| `GET /api/v1/search/jobs/{id}` | 查询外部任务状态（需 API Key） |
+| `GET /api/v1/search/jobs/{id}/results` | 获取外部任务结果（需 API Key） |
+| `GET /api/v1/search/jobs/{id}/stream` | 订阅外部任务 SSE（需 API Key） |
+| `POST /api/v1/search/jobs/{id}/cancel` | 取消外部任务（需 API Key） |
 | `GET /search?q=...` | 同阻塞搜索 |
 | `GET /api/watch` | 关注词列表 |
 | `POST /api/watch` | 添加关注词（后台定时补搜、去重累计） |
@@ -70,7 +81,7 @@ curl -s "http://localhost:8080/api/rexhub/search?keyword=ubuntu&page=1&page_size
 
 ## 前端功能
 
-- 搜索历史与多标签页（结果与标签保存在浏览器本地）
+- 搜索历史与多标签页（结果与标签保存在浏览器本地）；切换标签不中断后台任务，开始新搜索会立即取消前一个网页搜索并保留其部分结果
 - 结果排序（源数 / 完整源 / 大小 / 文件名）、类型 / 大小 / 扩展名 / 排除词过滤、近似文件名合并折叠
 - 搜索模式切换与诊断弹窗（High / Low ID、端口、服务器明细、各服务器原始返回）
 - 关注词页（`/watch`）：后台按间隔补搜并累计去重结果，数据保存在 `config.yaml` 同目录的 `watches.json`

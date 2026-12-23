@@ -32,7 +32,7 @@ const (
 )
 
 type SearchParams struct {
-	Query              string
+	Query string
 	// Charset controls how the query is encoded on the wire and for KAD keyword
 	// hashing: ""/"auto" (CJK→GBK), "gbk", or "utf8". Chinese eMule servers
 	// historically index GBK; dual-pass searches use both.
@@ -585,13 +585,20 @@ func normalizeSearchParams(params SearchParams) SearchParams {
 // must be fanned out per token or the remaining tokens never reach the network.
 // Longest tokens come first (they are the most discriminating) and the count is
 // capped so a single search cannot fan out unbounded.
+var kadStopWords = map[string]struct{}{
+	"the": {}, "a": {}, "an": {}, "of": {}, "in": {}, "on": {}, "at": {}, "to": {},
+	"for": {}, "and": {}, "or": {}, "is": {}, "are": {}, "was": {}, "were": {},
+	"be": {}, "by": {}, "with": {}, "from": {}, "this": {}, "that": {}, "these": {},
+	"those": {}, "it": {}, "its": {}, "as": {}, "not": {}, "no": {}, "yes": {},
+}
+
 func pickKadKeywords(query string) []string {
 	query = strings.TrimSpace(strings.ToLower(query))
 	if query == "" {
 		return nil
 	}
 	fields := strings.FieldsFunc(query, func(r rune) bool {
-		return strings.ContainsRune(" ()[]{}<>,._-!?:;\\/\"\t\r\n", r)
+		return strings.ContainsRune(" ()[]{}<>,._-!?:;\\/\"\t\r\n|｜，。！？；：、·（）【】《》“”‘’", r)
 	})
 	seen := make(map[string]struct{}, len(fields))
 	uniq := make([]string, 0, len(fields))
@@ -604,6 +611,18 @@ func pickKadKeywords(query string) []string {
 		}
 		seen[field] = struct{}{}
 		uniq = append(uniq, field)
+	}
+	if len(uniq) > 1 {
+		filtered := uniq[:0]
+		for _, field := range uniq {
+			if _, stop := kadStopWords[field]; stop {
+				continue
+			}
+			filtered = append(filtered, field)
+		}
+		if len(filtered) > 0 {
+			uniq = filtered
+		}
 	}
 	sort.SliceStable(uniq, func(i, j int) bool {
 		return len(uniq[i]) > len(uniq[j])
