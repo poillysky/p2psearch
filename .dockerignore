@@ -1,8 +1,14 @@
 .git
 .gitignore
-bin
-dist
-data
+/.github
+/bin
+/dist
+/data
+/refs
+config.yaml
+*.local.yaml
+watches.json
+watches.json.tmp
 *.md
 *.exe
 *.log

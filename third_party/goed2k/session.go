@@ -994,6 +994,11 @@ func (s *Session) OnServerSearchResult(sc *ServerConnection, result *serverproto
 	if task == nil || task.state != SearchStateRunning {
 		return
 	}
+	serverID := ""
+	if sc != nil {
+		serverID = sc.GetIdentifier()
+	}
+	task.noteServerHits(serverID, len(result.Results))
 	params := task.params
 	for _, entry := range result.Results {
 		searchResult := makeSearchResultFromServer(entry)
@@ -1006,10 +1011,6 @@ func (s *Session) OnServerSearchResult(sc *ServerConnection, result *serverproto
 		sc.SendSearchMore()
 		task.noteServerBatch(sc.GetIdentifier(), true, s.settings.ServerSearchTimeout)
 		return
-	}
-	serverID := ""
-	if sc != nil {
-		serverID = sc.GetIdentifier()
 	}
 	task.noteServerBatch(serverID, false, s.settings.ServerSearchTimeout)
 }
@@ -1036,6 +1037,24 @@ func matchesSearchFilters(result SearchResult, params SearchParams) bool {
 	}
 	if params.MinCompleteSources > 0 && result.CompleteSources < params.MinCompleteSources {
 		return false
+	}
+	if ft := strings.TrimSpace(params.FileType); ft != "" {
+		if !strings.EqualFold(strings.TrimSpace(result.FileType), ft) {
+			return false
+		}
+	}
+	if ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(params.Extension)), "."); ext != "" {
+		got := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(result.Extension)), ".")
+		if got == "" {
+			// Some servers omit the format tag; derive from the filename so the
+			// extension filter still behaves like users expect.
+			if i := strings.LastIndex(result.FileName, "."); i >= 0 {
+				got = strings.ToLower(strings.TrimSpace(result.FileName[i+1:]))
+			}
+		}
+		if got != ext {
+			return false
+		}
 	}
 	return true
 }

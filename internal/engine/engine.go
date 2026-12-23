@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	ed2k "github.com/goed2k/core"
 	"github.com/goed2k/core/bootstrap"
@@ -18,10 +19,36 @@ import (
 )
 
 var (
-	ErrBusy       = errors.New("another search is in progress")
-	ErrEmptyQuery = errors.New("query is empty")
-	ErrNotReady   = errors.New("ed2k engine is not ready")
+	ErrBusy            = errors.New("another search is in progress")
+	ErrEmptyQuery      = errors.New("query is empty")
+	ErrQueryTooLong    = errors.New("query is too long")
+	ErrNotReady        = errors.New("ed2k engine is not ready")
+	ErrModeUnavailable = errors.New("search mode unavailable")
 )
+
+// SearchMode selects which network paths a search uses.
+type SearchMode string
+
+const (
+	ModeSmart  SearchMode = "smart"  // local + global + KAD, with enrich passes
+	ModeLocal  SearchMode = "local"  // connected TCP servers only
+	ModeGlobal SearchMode = "global" // UDP GlobSearch across server.met targets
+	ModeKAD    SearchMode = "kad"    // KAD DHT only
+)
+
+// ParseSearchMode normalizes a mode parameter; empty/unknown falls back to smart.
+func ParseSearchMode(s string) SearchMode {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "local", "server", "tcp":
+		return ModeLocal
+	case "global", "udp":
+		return ModeGlobal
+	case "kad", "dht":
+		return ModeKAD
+	default:
+		return ModeSmart
+	}
+}
 
 // Result is a search hit exposed to the HTTP/API layer.
 type Result struct {
@@ -36,37 +63,108 @@ type Result struct {
 	Source          string `json:"source"` // server / kad / both
 }
 
+// SearchDiagnostics records how a search was executed for observability.
+type SearchDiagnostics struct {
+	Mode             string         `json:"mode"`
+	Scope            string         `json:"scope"`
+	ConnectedServers int            `json:"connected_servers"`
+	ServersQueried   int            `json:"servers_queried"`
+	ServerHits       map[string]int `json:"server_hits,omitempty"`
+	GlobalTargets    int            `json:"global_targets"`
+	GlobalHits       int            `json:"global_hits"`
+	EnrichPasses     int            `json:"enrich_passes"`
+	Charsets         []string       `json:"charsets,omitempty"`
+	ServerResults    int            `json:"server_results"`
+	KadResults       int            `json:"kad_results"`
+	BothResults      int            `json:"both_results"`
+	KadNodes         int            `json:"kad_nodes"`
+}
+
+// LastSearch is the persisted-in-memory summary of the most recent search.
+type LastSearch struct {
+	Query       string             `json:"query"`
+	Mode        string             `json:"mode"`
+	State       string             `json:"state"`
+	Count       int                `json:"count"`
+	ElapsedMs   int64              `json:"elapsed_ms"`
+	At          time.Time          `json:"at"`
+	Error       string             `json:"error,omitempty"`
+	Diagnostics *SearchDiagnostics `json:"diagnostics,omitempty"`
+}
+
+// Diagnostics is returned by /api/diagnostics.
+type Diagnostics struct {
+	Status     Status      `json:"status"`
+	LastSearch *LastSearch `json:"last_search,omitempty"`
+}
+
 // SearchResponse is returned by Search.
 type SearchResponse struct {
-	Query     string   `json:"query"`
-	State     string   `json:"state"`
-	Count     int      `json:"count"`
-	Limit     int      `json:"limit"`
-	ElapsedMs int64    `json:"elapsed_ms"`
-	Error     string   `json:"error,omitempty"`
-	Results   []Result `json:"results"`
-	Strategy  string   `json:"strategy,omitempty"` // local+global+kad | failover+backup
-	Failover  bool     `json:"failover,omitempty"`
+	Query       string             `json:"query"`
+	State       string             `json:"state"`
+	Count       int                `json:"count"`
+	Limit       int                `json:"limit"`
+	ElapsedMs   int64              `json:"elapsed_ms"`
+	Error       string             `json:"error,omitempty"`
+	Results     []Result           `json:"results"`
+	Strategy    string             `json:"strategy,omitempty"` // local+global+kad | failover+backup
+	Failover    bool               `json:"failover,omitempty"`
+	Mode        string             `json:"mode,omitempty"`
+	Diagnostics *SearchDiagnostics `json:"diagnostics,omitempty"`
+}
+
+// ServerInfo exposes per-server connection and ID details for diagnostics.
+type ServerInfo struct {
+	Address       string `json:"address"`
+	Name          string `json:"name,omitempty"`
+	IDClass       string `json:"id_class"`
+	ClientID      int32  `json:"client_id,omitempty"`
+	Users         int32  `json:"users,omitempty"`
+	Files         int32  `json:"files,omitempty"`
+	UDPStatsValid bool   `json:"udp_stats_valid,omitempty"`
+	UDPUsers      uint32 `json:"udp_users,omitempty"`
+	UDPFiles      uint32 `json:"udp_files,omitempty"`
+	Primary       bool   `json:"primary,omitempty"`
+	Obfuscated    bool   `json:"obfuscated,omitempty"`
 }
 
 // Status is a lightweight health snapshot.
 type Status struct {
-	Ready             bool     `json:"ready"`
-	Servers           string   `json:"servers,omitempty"`
-	ConnectedServers  []string `json:"connected_servers,omitempty"`
-	ConnectedCount    int      `json:"connected_count"`
-	ConfiguredCount   int      `json:"configured_count"`
-	DHTEnabled        bool     `json:"dht_enabled"`
-	DHTNodes          int      `json:"dht_nodes,omitempty"`
-	Searching         bool     `json:"searching"`
-	Proxy             string   `json:"proxy,omitempty"`
-	SearchViaProxy    bool     `json:"search_via_proxy"`
+	Ready            bool         `json:"ready"`
+	Servers          string       `json:"servers,omitempty"`
+	ConnectedServers []string     `json:"connected_servers,omitempty"`
+	ConnectedCount   int          `json:"connected_count"`
+	ConfiguredCount  int          `json:"configured_count"`
+	DHTEnabled       bool         `json:"dht_enabled"`
+	DHTNodes         int          `json:"dht_nodes,omitempty"`
+	Searching        bool         `json:"searching"`
+	Proxy            string       `json:"proxy,omitempty"`
+	SearchViaProxy   bool         `json:"search_via_proxy"`
+	TCPPort          int          `json:"tcp_port,omitempty"`
+	UDPPort          int          `json:"udp_port,omitempty"`
+	ClientID         int32        `json:"client_id,omitempty"`
+	IDClass          string       `json:"id_class,omitempty"`
+	HighID           bool         `json:"high_id"`
+	ServersDetail    []ServerInfo `json:"servers_detail,omitempty"`
 }
 
 // SearchOpts controls a single search call.
 type SearchOpts struct {
-	Wait  time.Duration
-	Limit int
+	Wait               time.Duration
+	Limit              int
+	Mode               SearchMode
+	MinSize            int64
+	MaxSize            int64
+	MinSources         int
+	MinCompleteSources int
+	FileType           string
+	Extension          string
+	// Strict keeps only hits whose filename contains every query token
+	// (falls back to all hits when nothing matches).
+	Strict bool
+	// Background marks scheduled/watch searches so a foreground search can
+	// preempt them instead of failing with ErrBusy.
+	Background bool
 }
 
 // Engine wraps goed2k for search-only use.
@@ -75,20 +173,28 @@ type Engine struct {
 	app    *config.App
 	log    *slog.Logger
 
-	mu        sync.Mutex
-	searching bool
-	stopCh    chan struct{}
-	wg        sync.WaitGroup
+	mu               sync.Mutex
+	searching        bool
+	searchBackground bool
+	cancelSearch     context.CancelFunc
+	stopCh           chan struct{}
+	wg               sync.WaitGroup
 
 	// discovered holds server.met addresses ranked by file count, refreshed at
 	// bootstrap. Keeping it here means a search never touches the network just
 	// to widen its server pool.
-	discMu     sync.RWMutex
-	discovered []string
+	discMu          sync.RWMutex
+	discovered      []string
+	discFetchMu     sync.Mutex
+	discRefreshMu   sync.Mutex
+	lastDiscRefresh time.Time
 
 	// health tracks handshake success/timeout per server. High-Files servers are
 	// demoted on failure, never deleted from config (see server_health.go).
 	health *serverHealthMap
+
+	lastMu     sync.RWMutex
+	lastSearch *LastSearch
 }
 
 // Start boots the ed2k client and begins server/KAD bootstrap.
@@ -148,22 +254,104 @@ func (e *Engine) Status() Status {
 	searching := e.searching
 	e.mu.Unlock()
 
+	snaps := e.client.ServerStatuses()
 	connected := e.connectedServerAddrs()
 	st := Status{
 		Ready:            true,
 		Servers:          strings.Join(connected, ","),
 		ConnectedServers: connected,
 		ConnectedCount:   len(connected),
-		ConfiguredCount:  len(e.client.ServerStatuses()),
+		ConfiguredCount:  len(snaps),
 		DHTEnabled:       e.app.EnableKAD,
 		Searching:        searching,
 		Proxy:            proxyutil.RedactString(e.app.ProxyURL),
 		SearchViaProxy:   proxyutil.SearchTunneled(),
+		TCPPort:          e.app.ListenPort,
+		UDPPort:          e.app.UDPPort,
+		IDClass:          "UNKNOWN",
 	}
+	details := make([]ServerInfo, 0, len(snaps))
+	for _, s := range snaps {
+		if !s.HandshakeCompleted && !s.Connected {
+			continue
+		}
+		addr := s.Address
+		if addr == "" {
+			addr = s.Identifier
+		}
+		info := ServerInfo{
+			Address:       addr,
+			Name:          s.Name,
+			IDClass:       s.IDClass(),
+			ClientID:      s.ClientID,
+			Users:         s.StatusUsers,
+			Files:         s.StatusFiles,
+			UDPStatsValid: s.UDPStatsValid,
+			UDPUsers:      s.UDPUsers,
+			UDPFiles:      s.UDPFiles,
+			Primary:       s.Primary,
+			Obfuscated:    s.ObfuscationTCPPort > 0,
+		}
+		details = append(details, info)
+		if s.HandshakeCompleted && s.ClientID != 0 && st.ClientID == 0 {
+			st.ClientID = s.ClientID
+			st.IDClass = s.IDClass()
+			st.HighID = !ed2k.IsLowID(s.ClientID)
+		}
+	}
+	sort.SliceStable(details, func(i, j int) bool {
+		if details[i].Address != details[j].Address {
+			return details[i].Address < details[j].Address
+		}
+		return details[i].Name < details[j].Name
+	})
+	st.ServersDetail = details
 	if e.app.EnableKAD {
 		st.DHTNodes = e.client.DHTStatus().KnownNodes
 	}
 	return st
+}
+
+// Diagnostics returns the current status plus the most recent search report.
+func (e *Engine) Diagnostics() Diagnostics {
+	if e == nil {
+		return Diagnostics{}
+	}
+	out := Diagnostics{Status: e.Status()}
+	e.lastMu.RLock()
+	if e.lastSearch != nil {
+		cp := *e.lastSearch
+		if e.lastSearch.Diagnostics != nil {
+			d := *e.lastSearch.Diagnostics
+			if d.ServerHits != nil {
+				d.ServerHits = copyHitCounts(d.ServerHits)
+			}
+			if d.Charsets != nil {
+				d.Charsets = append([]string(nil), d.Charsets...)
+			}
+			cp.Diagnostics = &d
+		}
+		out.LastSearch = &cp
+	}
+	e.lastMu.RUnlock()
+	return out
+}
+
+func (e *Engine) setLastSearch(ls *LastSearch) {
+	e.lastMu.Lock()
+	e.lastSearch = ls
+	e.lastMu.Unlock()
+}
+
+func copyHitCounts(in map[string]int) map[string]int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func (e *Engine) connectedServerAddrs() []string {
@@ -222,9 +410,12 @@ func (e *Engine) SearchStream(ctx context.Context, query string, opts SearchOpts
 }
 
 func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit func(SearchProgress) error) (SearchResponse, error) {
-	query = strings.TrimSpace(query)
+	query = NormalizeQuery(query)
 	if query == "" {
 		return SearchResponse{}, ErrEmptyQuery
+	}
+	if utf8.RuneCountInString(query) > maxQueryRunes {
+		return SearchResponse{}, ErrQueryTooLong
 	}
 	if e == nil || e.client == nil {
 		return SearchResponse{}, ErrNotReady
@@ -239,63 +430,83 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 	}
 	limit := e.app.ClampLimit(opts.Limit)
 
-	e.mu.Lock()
-	if e.searching {
-		e.mu.Unlock()
-		return SearchResponse{}, ErrBusy
+	mode := ParseSearchMode(string(opts.Mode))
+	scope := scopeForMode(mode, e.app.EnableKAD)
+	if scope == 0 {
+		return SearchResponse{}, fmt.Errorf("%w: KAD 未启用", ErrModeUnavailable)
 	}
-	e.searching = true
-	e.mu.Unlock()
-	defer func() {
-		e.mu.Lock()
-		e.searching = false
-		e.mu.Unlock()
-	}()
+
+	runCtx, err := e.acquireSearch(ctx, opts.Background)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	ctx = runCtx
+	defer e.releaseSearch()
 
 	_ = e.client.StopSearch()
 	started := time.Now()
+	if wait >= 30*time.Second {
+		e.maybeRefreshDiscovered(10 * time.Minute)
+	}
 
 	emitter := newProgressEmitter(emit, query, limit, started)
+	if mode != ModeSmart {
+		emitter.setStrategy(scopeLabel(scope))
+	}
 	onSnap := func(cur ed2k.SearchSnapshot) { emitter.push(cur, time.Now()) }
 
 	priority := e.app.PrioritySlice()
 	warmDeadline := time.Now().Add(searchWarmupBudget(wait))
-	e.ensureConnected(priority, "priority", warmDeadline)
-
-	// Widen the server pool up-front so the first search already reaches backups.
-	if backups := e.pickBackupServers(); len(backups) > 0 {
-		e.connectMany(backups, warmDeadline)
-	}
-
-	scope := ed2k.SearchScopeServer | ed2k.SearchScopeGlobal
-	if e.app.EnableKAD {
-		scope |= ed2k.SearchScopeDHT
+	if mode == ModeSmart || mode == ModeLocal {
+		e.ensureConnected(priority, "priority", warmDeadline)
+		// Widen the server pool up-front so the first search already reaches backups.
+		if mode == ModeSmart {
+			if backups := e.pickBackupServers(); len(backups) > 0 {
+				e.connectMany(backups, warmDeadline)
+			}
+		}
 	}
 
 	var snap ed2k.SearchSnapshot
 
 	totalConnected := len(e.connectedServerAddrs())
-	if totalConnected == 0 {
+	if totalConnected == 0 && (mode == ModeSmart || mode == ModeLocal) {
 		e.log.Info("no servers online after widen", "priority", len(priority))
 		emitter.markNoServers()
 	}
 
-	globalTargets := e.globalSearchTargets(28, 0)
-	handle, err := e.client.StartSearch(ed2k.SearchParams{
-		Query:         query,
-		Scope:         scope,
-		Charset:       "utf8", // public servers mostly match UTF-8; GBK is a CJK enrich pass
-		GlobalServers: globalTargets,
-		GlobalMax:     28,
-	})
+	globalTargets := []string{}
+	if mode == ModeSmart || mode == ModeGlobal {
+		globalTargets = e.globalSearchTargets(28, 0)
+	}
+	if mode == ModeGlobal && len(globalTargets) == 0 {
+		return SearchResponse{}, fmt.Errorf("%w: 没有可用的 Global UDP 服务器目标", ErrModeUnavailable)
+	}
+
+	baseParams := ed2k.SearchParams{
+		Query:              query,
+		Scope:              scope,
+		Charset:            "utf8", // public servers mostly match UTF-8; GBK is a CJK enrich pass
+		MinSize:            opts.MinSize,
+		MaxSize:            opts.MaxSize,
+		MinSources:         opts.MinSources,
+		MinCompleteSources: opts.MinCompleteSources,
+		FileType:           strings.TrimSpace(opts.FileType),
+		Extension:          strings.TrimSpace(opts.Extension),
+		GlobalServers:      globalTargets,
+		GlobalMax:          28,
+	}
+	handle, err := e.client.StartSearch(baseParams)
 	if err != nil {
 		return SearchResponse{}, err
 	}
 	e.log.Info("search started",
 		"query", query,
+		"mode", string(mode),
+		"scope", scopeLabel(scope),
 		"tcp_servers", totalConnected,
 		"global_udp", len(globalTargets),
-		"kad", e.app.EnableKAD,
+		"kad", scope&ed2k.SearchScopeDHT != 0,
 	)
 
 	// Remember every server we already queried so enrich rotates to fresh
@@ -333,7 +544,16 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 
 	// Keep searching while wait remains. Servers often finish their first batch
 	// early; reconnecting backups and re-querying fills in late/unique hits.
-	const maxEnrichPasses = 3
+	// Fixed modes (local/global/kad) stay single-pass: the user asked for that
+	// network only, and enrich would widen it behind their back.
+	maxEnrichPasses := 3
+	if mode != ModeSmart {
+		maxEnrichPasses = 0
+	} else if wait >= 45*time.Second {
+		maxEnrichPasses = 5
+	}
+	enrichPasses := 0
+	charsetsUsed := []string{"utf8"}
 	charsetIdx := 0
 	for pass := 0; pass < maxEnrichPasses; pass++ {
 		remain := wait - time.Since(started)
@@ -351,13 +571,23 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 		// encoding, so peers already hit with UTF-8 are still useful. Same-
 		// charset passes rotate away used non-priority peers and only dial
 		// addresses never tried on this query.
+		enrichGlobalMax := 32
+		rotateWant := 6
+		if len(snap.Results) < 20 {
+			enrichGlobalMax = 48
+			rotateWant = 10
+		}
+		if len(snap.Results) < 5 {
+			enrichGlobalMax = 60
+			rotateWant = 12
+		}
 		var fresh []string
 		changingCharset := charsetIdx < len(charsets)
 		if changingCharset {
 			fresh = e.pickBackupServers()
 		} else {
-			_ = e.rotateNonPriorityServers(6)
-			fresh = e.pickServersExcluding(triedServers, 6)
+			_ = e.rotateNonPriorityServers(rotateWant)
+			fresh = e.pickServersExcluding(triedServers, rotateWant)
 		}
 		gotNewTCP := false
 		if len(fresh) > 0 {
@@ -408,9 +638,9 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 		var globTargets []string
 		if charset != "utf8" {
 			// Charset pass: re-probe a broad Global set (encoding changes hits).
-			globTargets = e.globalSearchTargets(32, 0)
+			globTargets = e.globalSearchTargets(enrichGlobalMax, 0)
 		} else {
-			globTargets = e.globalSearchTargets(32, (pass+1)*20)
+			globTargets = e.globalSearchTargets(enrichGlobalMax, (pass+1)*20)
 			filtered := filterAddrs(globTargets, triedServers)
 			if len(filtered) >= 8 {
 				globTargets = filtered
@@ -418,13 +648,13 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 		}
 		markTried(globTargets...)
 
-		handle, err = e.client.StartSearch(ed2k.SearchParams{
-			Query:         query,
-			Scope:         scope,
-			Charset:       charset,
-			GlobalServers: globTargets,
-			GlobalMax:     32,
-		})
+		enrichPasses++
+		charsetsUsed = append(charsetsUsed, charset)
+		enrichParams := baseParams
+		enrichParams.Charset = charset
+		enrichParams.GlobalServers = globTargets
+		enrichParams.GlobalMax = enrichGlobalMax
+		handle, err = e.client.StartSearch(enrichParams)
 		if err != nil {
 			return SearchResponse{}, err
 		}
@@ -468,34 +698,180 @@ func (e *Engine) search(ctx context.Context, query string, opts SearchOpts, emit
 	results := make([]Result, 0, len(snap.Results))
 	for _, r := range snap.Results {
 		results = append(results, toResult(r))
-		if len(results) >= limit {
-			break
-		}
+	}
+	if opts.Strict {
+		results = filterStrict(query, results)
+	}
+	results = rankResults(query, results)
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
 	}
 
 	strategy, failover := emitter.strategyLabel()
+	diag := buildSearchDiagnostics(mode, scope, snap, totalConnected, len(globalTargets), enrichPasses, charsetsUsed, e.kadNodeCount())
+	elapsed := time.Since(started).Milliseconds()
 	resp := SearchResponse{
-		Query:     query,
-		State:     string(snap.State),
-		Count:     len(results),
-		Limit:     limit,
-		ElapsedMs: time.Since(started).Milliseconds(),
-		Error:     snap.Error,
-		Results:   results,
-		Strategy:  strategy,
-		Failover:  failover,
+		Query:       query,
+		State:       string(snap.State),
+		Count:       len(results),
+		Limit:       limit,
+		ElapsedMs:   elapsed,
+		Error:       snap.Error,
+		Results:     results,
+		Strategy:    strategy,
+		Failover:    failover,
+		Mode:        string(mode),
+		Diagnostics: diag,
 	}
+	e.setLastSearch(&LastSearch{
+		Query:       query,
+		Mode:        string(mode),
+		State:       resp.State,
+		Count:       resp.Count,
+		ElapsedMs:   elapsed,
+		At:          time.Now(),
+		Error:       resp.Error,
+		Diagnostics: diag,
+	})
 	e.log.Info("search finished",
 		"query", query,
+		"mode", string(mode),
 		"count", resp.Count,
 		"limit", limit,
 		"state", resp.State,
 		"strategy", strategy,
 		"failover", failover,
 		"elapsed_ms", resp.ElapsedMs,
-		"servers", e.Status().ConnectedCount,
+		"enrich_passes", enrichPasses,
+		"servers", totalConnected,
 	)
 	return resp, nil
+}
+
+// acquireSearch takes the single-search lock. A foreground search preempts a
+// running background (watch) search instead of failing with ErrBusy; two
+// foreground searches still collide as before.
+func (e *Engine) acquireSearch(parent context.Context, background bool) (context.Context, error) {
+	for {
+		if err := parent.Err(); err != nil {
+			return nil, err
+		}
+		e.mu.Lock()
+		if !e.searching {
+			e.searching = true
+			e.searchBackground = background
+			runCtx, cancel := context.WithCancel(parent)
+			e.cancelSearch = cancel
+			e.mu.Unlock()
+			return runCtx, nil
+		}
+		if background || !e.searchBackground {
+			e.mu.Unlock()
+			return nil, ErrBusy
+		}
+		cancel := e.cancelSearch
+		e.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			time.Sleep(40 * time.Millisecond)
+			e.mu.Lock()
+			if !e.searching {
+				e.mu.Unlock()
+				break
+			}
+			if time.Now().After(deadline) {
+				e.mu.Unlock()
+				return nil, ErrBusy
+			}
+			e.mu.Unlock()
+		}
+	}
+}
+
+func (e *Engine) releaseSearch() {
+	e.mu.Lock()
+	if e.cancelSearch != nil {
+		e.cancelSearch()
+		e.cancelSearch = nil
+	}
+	e.searching = false
+	e.searchBackground = false
+	e.mu.Unlock()
+}
+
+func scopeForMode(mode SearchMode, kadEnabled bool) ed2k.SearchScope {
+	switch mode {
+	case ModeLocal:
+		return ed2k.SearchScopeServer
+	case ModeGlobal:
+		return ed2k.SearchScopeGlobal
+	case ModeKAD:
+		if kadEnabled {
+			return ed2k.SearchScopeDHT
+		}
+		return 0
+	default:
+		scope := ed2k.SearchScopeServer | ed2k.SearchScopeGlobal
+		if kadEnabled {
+			scope |= ed2k.SearchScopeDHT
+		}
+		return scope
+	}
+}
+
+func scopeLabel(scope ed2k.SearchScope) string {
+	parts := make([]string, 0, 3)
+	if scope&ed2k.SearchScopeServer != 0 {
+		parts = append(parts, "server")
+	}
+	if scope&ed2k.SearchScopeGlobal != 0 {
+		parts = append(parts, "global")
+	}
+	if scope&ed2k.SearchScopeDHT != 0 {
+		parts = append(parts, "kad")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "+")
+}
+
+func (e *Engine) kadNodeCount() int {
+	if e == nil || e.client == nil || !e.app.EnableKAD {
+		return 0
+	}
+	return e.client.DHTStatus().KnownNodes
+}
+
+func buildSearchDiagnostics(mode SearchMode, scope ed2k.SearchScope, snap ed2k.SearchSnapshot, connected, globalTargets, enrichPasses int, charsets []string, kadNodes int) *SearchDiagnostics {
+	diag := &SearchDiagnostics{
+		Mode:             string(mode),
+		Scope:            scopeLabel(scope),
+		ConnectedServers: connected,
+		ServersQueried:   len(snap.ServerHits),
+		ServerHits:       copyHitCounts(snap.ServerHits),
+		GlobalTargets:    globalTargets,
+		GlobalHits:       snap.GlobalHits,
+		EnrichPasses:     enrichPasses,
+		Charsets:         append([]string(nil), charsets...),
+		KadNodes:         kadNodes,
+	}
+	for _, r := range snap.Results {
+		server := r.Source&ed2k.SearchResultServer != 0
+		kad := r.Source&ed2k.SearchResultKAD != 0
+		switch {
+		case server && kad:
+			diag.BothResults++
+		case kad:
+			diag.KadResults++
+		default:
+			diag.ServerResults++
+		}
+	}
+	return diag
 }
 
 // waitSearch polls the search handle until the natural end or the wait budget.
@@ -542,6 +918,11 @@ func (e *Engine) waitSearch(ctx context.Context, handle ed2k.SearchHandle, budge
 		}
 		if limit > 0 && n >= limit {
 			_ = handle.Stop()
+			latest := handle.Snapshot()
+			if len(latest.Results) >= len(snap.Results) {
+				snap = latest
+			}
+			report(snap)
 			break
 		}
 
@@ -611,22 +992,38 @@ func (e *Engine) waitSearch(ctx context.Context, handle ed2k.SearchHandle, budge
 func mergeSearchSnapshots(a, b ed2k.SearchSnapshot) ed2k.SearchSnapshot {
 	out := b
 	if len(a.Results) == 0 {
+		out.ServerHits = mergeHitMaps(a.ServerHits, b.ServerHits)
+		out.GlobalHits = a.GlobalHits + b.GlobalHits
 		return out
 	}
 	if len(b.Results) == 0 {
 		out = a
+		out.ServerHits = mergeHitMaps(a.ServerHits, b.ServerHits)
+		out.GlobalHits = a.GlobalHits + b.GlobalHits
 		return out
 	}
+	out.ServerHits = mergeHitMaps(a.ServerHits, b.ServerHits)
+	out.GlobalHits = a.GlobalHits + b.GlobalHits
 	byHash := make(map[string]ed2k.SearchResult, len(a.Results)+len(b.Results))
 	order := make([]string, 0, len(a.Results)+len(b.Results))
 	add := func(r ed2k.SearchResult) {
 		key := resultKey(r)
 		if prev, ok := byHash[key]; ok {
+			prev.FileName = betterResultFileName(prev.FileName, r.FileName)
+			if prev.FileSize == 0 && r.FileSize > 0 {
+				prev.FileSize = r.FileSize
+			}
 			if r.Sources > prev.Sources {
 				prev.Sources = r.Sources
 			}
 			if r.CompleteSources > prev.CompleteSources {
 				prev.CompleteSources = r.CompleteSources
+			}
+			if prev.Extension == "" {
+				prev.Extension = r.Extension
+			}
+			if prev.FileType == "" {
+				prev.FileType = r.FileType
 			}
 			prev.Source |= r.Source
 			byHash[key] = prev
@@ -648,6 +1045,20 @@ func mergeSearchSnapshots(a, b ed2k.SearchSnapshot) ed2k.SearchSnapshot {
 	out.Results = merged
 	if a.Error != "" && out.Error == "" {
 		out.Error = a.Error
+	}
+	return out
+}
+
+func mergeHitMaps(a, b map[string]int) map[string]int {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(a)+len(b))
+	for k, v := range a {
+		out[k] += v
+	}
+	for k, v := range b {
+		out[k] += v
 	}
 	return out
 }
@@ -856,6 +1267,8 @@ func (e *Engine) refreshDiscoveredServers() {
 	if len(e.app.ServerMetURLs) == 0 {
 		return
 	}
+	e.discFetchMu.Lock()
+	defer e.discFetchMu.Unlock()
 	list := e.ListServerMetAddresses(e.app.ServerMetURLs, 200)
 	if list.Count == 0 {
 		e.log.Warn("server.met produced no usable servers", "sources", len(e.app.ServerMetURLs))
@@ -864,7 +1277,29 @@ func (e *Engine) refreshDiscoveredServers() {
 	e.discMu.Lock()
 	e.discovered = list.Addresses
 	e.discMu.Unlock()
+	e.discRefreshMu.Lock()
+	e.lastDiscRefresh = time.Now()
+	e.discRefreshMu.Unlock()
 	e.log.Info("server.met cached", "servers", list.Count, "sources", len(e.app.ServerMetURLs))
+}
+
+// maybeRefreshDiscovered triggers an async server.met refresh for long searches
+// when the cached ranking has gone stale, so enrich passes can reach new peers.
+func (e *Engine) maybeRefreshDiscovered(minAge time.Duration) {
+	if e == nil || e.app == nil || len(e.app.ServerMetURLs) == 0 {
+		return
+	}
+	e.discRefreshMu.Lock()
+	if !e.lastDiscRefresh.IsZero() && time.Since(e.lastDiscRefresh) < minAge {
+		e.discRefreshMu.Unlock()
+		return
+	}
+	e.lastDiscRefresh = time.Now()
+	e.discRefreshMu.Unlock()
+	go func() {
+		e.log.Info("async server.met refresh for long search")
+		e.refreshDiscoveredServers()
+	}()
 }
 
 func (e *Engine) refreshLoop() {
@@ -1182,16 +1617,25 @@ func sourceLabel(src ed2k.SearchResultSource) string {
 	}
 }
 
-// toResult converts a core search hit into the API shape.
+// toResult converts a core search hit into the API shape, backfilling the
+// extension and file type from the filename when the protocol left them empty.
 func toResult(r ed2k.SearchResult) Result {
+	ext := normalizeExtension(r.Extension)
+	if ext == "" {
+		ext = deriveExtension(r.FileName)
+	}
+	fileType := strings.TrimSpace(r.FileType)
+	if fileType == "" && ext != "" {
+		fileType = deriveFileType(ext)
+	}
 	return Result{
 		FileName:        r.FileName,
 		FileSize:        r.FileSize,
 		Hash:            r.Hash.String(),
 		Sources:         r.Sources,
 		CompleteSources: r.CompleteSources,
-		Extension:       r.Extension,
-		FileType:        r.FileType,
+		Extension:       ext,
+		FileType:        fileType,
 		ED2K:            r.ED2KLink(),
 		Source:          sourceLabel(r.Source),
 	}
@@ -1280,6 +1724,14 @@ func newProgressEmitter(emit func(SearchProgress) error, query string, limit int
 		sent:     make(map[string]struct{}),
 		strategy: "local+global+kad",
 	}
+}
+
+// setStrategy overrides the reported strategy label (used by fixed search modes).
+func (p *progressEmitter) setStrategy(label string) {
+	if p == nil || label == "" {
+		return
+	}
+	p.strategy = label
 }
 
 // enterEnrich switches the reported phase to the second (failover) pass.

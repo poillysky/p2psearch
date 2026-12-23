@@ -24,14 +24,18 @@
     </a>
     <nav class="topnav-nav" aria-label="主导航">
       <a class="nav-link active" href="/" aria-current="page">搜索</a>
+      <a class="nav-link" href="/watch">关注</a>
       <a class="nav-link" href="/settings">设置</a>
     </nav>
   </header>
 
   <main class="compose">
     <section class="hero-search">
-      <h1 class="brand-hero">P2P Search</h1>
-      <p class="lede">在 ED2K 与 KAD 里找冷门源，复制链接，直达离线。</p>
+      <div class="hero-copy">
+        <div class="hero-kicker"><span class="hero-kicker-line" aria-hidden="true"></span>ED2K · KAD 信号检索</div>
+        <h1 class="brand-hero">P2P Search</h1>
+        <p class="lede">在 ED2K 与 KAD 里找冷门源，复制链接，直达离线。</p>
+      </div>
 
       <form class="search" id="form" role="search">
         <div class="search-shell">
@@ -45,31 +49,120 @@
         <span class="stat"><span class="dot" id="readyDot"></span><span id="readyText">检测中…</span></span>
         <span class="stat">KAD <strong id="dhtNodes">-</strong></span>
         <span class="stat">服务器 <strong id="serverCount">-</strong></span>
+        <span class="stat">ID <strong id="idClass">-</strong></span>
+        <button type="button" class="ghost status-diag" id="diagBtn">诊断</button>
+      </div>
+
+      <div class="search-controls">
+        <div class="control-field">
+          <span>搜索模式</span>
+          <div class="rex-select" data-rex-select>
+            <input type="hidden" id="searchMode" name="searchMode" value="smart" />
+            <button type="button" class="rex-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="搜索模式">
+              <span class="rex-select-value">智能（本地 + 全局 + KAD）</span>
+              <span class="rex-select-chevron" aria-hidden="true"></span>
+            </button>
+            <div class="rex-select-menu" role="listbox" hidden>
+              <button type="button" role="option" class="rex-select-option" data-value="smart" aria-selected="true">智能（本地 + 全局 + KAD）</button>
+              <button type="button" role="option" class="rex-select-option" data-value="local" aria-selected="false">本地服务器</button>
+              <button type="button" role="option" class="rex-select-option" data-value="global" aria-selected="false">全局 UDP</button>
+              <button type="button" role="option" class="rex-select-option" data-value="kad" aria-selected="false">仅 KAD</button>
+            </div>
+          </div>
+        </div>
+        <button type="button" class="ghost" id="watchBtn" title="后台定时补搜该关键词并累计结果">关注此词</button>
+      </div>
+
+      <div class="history-row" id="historyRow" hidden>
+        <span class="history-label">最近搜索</span>
+        <div class="history-list" id="historyList"></div>
+        <button type="button" class="ghost history-clear" id="clearHistoryBtn">清空</button>
       </div>
     </section>
+
+    <div class="search-tabs" id="searchTabs" role="tablist" aria-label="搜索标签" hidden></div>
 
     <section class="results-panel" aria-live="polite" aria-busy="false" id="resultsPanel">
       <div class="results-toolbar" id="resultsToolbar" hidden>
         <p class="results-count" id="resultsCount"></p>
         <div class="results-filters" id="resultsFilters">
-          <label class="filter-field">
-            <span class="visually-hidden">类型</span>
-            <select id="filterType" aria-label="类型过滤">
-              <option value="all">全部类型</option>
-              <option value="video">视频</option>
-              <option value="archive">压缩包</option>
-              <option value="doc">文档</option>
-            </select>
+          <div class="filter-field">
+            <div class="rex-select rex-select--filter" data-rex-select>
+              <input type="hidden" id="filterType" value="all" />
+              <button type="button" class="rex-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="类型过滤">
+                <span class="rex-select-value">全部类型</span>
+                <span class="rex-select-chevron" aria-hidden="true"></span>
+              </button>
+              <div class="rex-select-menu" role="listbox" hidden>
+                <button type="button" role="option" class="rex-select-option" data-value="all" aria-selected="true">全部类型</button>
+                <button type="button" role="option" class="rex-select-option" data-value="video" aria-selected="false">视频</button>
+                <button type="button" role="option" class="rex-select-option" data-value="archive" aria-selected="false">压缩包</button>
+                <button type="button" role="option" class="rex-select-option" data-value="doc" aria-selected="false">文档</button>
+              </div>
+            </div>
+          </div>
+          <div class="filter-field">
+            <div class="rex-select rex-select--filter" data-rex-select>
+              <input type="hidden" id="filterMinSources" value="0" />
+              <button type="button" class="rex-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="最小源数">
+                <span class="rex-select-value">源数不限</span>
+                <span class="rex-select-chevron" aria-hidden="true"></span>
+              </button>
+              <div class="rex-select-menu" role="listbox" hidden>
+                <button type="button" role="option" class="rex-select-option" data-value="0" aria-selected="true">源数不限</button>
+                <button type="button" role="option" class="rex-select-option" data-value="1" aria-selected="false">≥ 1 源</button>
+                <button type="button" role="option" class="rex-select-option" data-value="3" aria-selected="false">≥ 3 源</button>
+                <button type="button" role="option" class="rex-select-option" data-value="5" aria-selected="false">≥ 5 源</button>
+                <button type="button" role="option" class="rex-select-option" data-value="10" aria-selected="false">≥ 10 源</button>
+              </div>
+            </div>
+          </div>
+          <div class="filter-field">
+            <div class="rex-select rex-select--filter" data-rex-select>
+              <input type="hidden" id="filterSize" value="all" />
+              <button type="button" class="rex-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="大小过滤">
+                <span class="rex-select-value">大小不限</span>
+                <span class="rex-select-chevron" aria-hidden="true"></span>
+              </button>
+              <div class="rex-select-menu" role="listbox" hidden>
+                <button type="button" role="option" class="rex-select-option" data-value="all" aria-selected="true">大小不限</button>
+                <button type="button" role="option" class="rex-select-option" data-value="lt100" aria-selected="false">小于 100 MB</button>
+                <button type="button" role="option" class="rex-select-option" data-value="100to1g" aria-selected="false">100 MB – 1 GB</button>
+                <button type="button" role="option" class="rex-select-option" data-value="1gto4g" aria-selected="false">1 GB – 4 GB</button>
+                <button type="button" role="option" class="rex-select-option" data-value="gt4g" aria-selected="false">大于 4 GB</button>
+              </div>
+            </div>
+          </div>
+          <div class="filter-field">
+            <div class="rex-select rex-select--filter" data-rex-select>
+              <input type="hidden" id="sortBy" value="default" />
+              <button type="button" class="rex-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="排序">
+                <span class="rex-select-value">默认排序</span>
+                <span class="rex-select-chevron" aria-hidden="true"></span>
+              </button>
+              <div class="rex-select-menu" role="listbox" hidden>
+                <button type="button" role="option" class="rex-select-option" data-value="default" aria-selected="true">默认排序</button>
+                <button type="button" role="option" class="rex-select-option" data-value="sources" aria-selected="false">源数最多</button>
+                <button type="button" role="option" class="rex-select-option" data-value="complete" aria-selected="false">完整源最多</button>
+                <button type="button" role="option" class="rex-select-option" data-value="sizeDesc" aria-selected="false">大小从大到小</button>
+                <button type="button" role="option" class="rex-select-option" data-value="sizeAsc" aria-selected="false">大小从小到大</button>
+                <button type="button" role="option" class="rex-select-option" data-value="name" aria-selected="false">文件名 A–Z</button>
+              </div>
+            </div>
+          </div>
+          <label class="filter-field filter-text">
+            <span class="visually-hidden">扩展名</span>
+            <input type="text" id="filterExt" placeholder="扩展名" autocomplete="off" spellcheck="false" />
           </label>
-          <label class="filter-field">
-            <span class="visually-hidden">最小源数</span>
-            <select id="filterMinSources" aria-label="最小源数">
-              <option value="0">源数不限</option>
-              <option value="1">≥ 1 源</option>
-              <option value="3">≥ 3 源</option>
-              <option value="5">≥ 5 源</option>
-              <option value="10">≥ 10 源</option>
-            </select>
+          <label class="filter-field filter-text">
+            <span class="visually-hidden">排除关键词</span>
+            <input type="text" id="filterExclude" placeholder="排除关键词" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="check filter-check" for="clusterToggle">
+            <input type="checkbox" id="clusterToggle" /> 合并相似
+          </label>
+          <label class="check filter-check" for="filterStrict">
+            <input type="checkbox" id="filterStrict" /> 全词
           </label>
         </div>
         <nav class="pager" id="pager" aria-label="结果分页"></nav>
@@ -100,6 +193,17 @@
     </section>
   </main>
 
+  <dialog class="probe-dialog diag-dialog" id="diagDialog" aria-labelledby="diagDialogTitle">
+    <div class="probe-dialog-head">
+      <h2 id="diagDialogTitle">网络与搜索诊断</h2>
+      <div class="diag-head-actions">
+        <button type="button" class="ghost" id="diagRefreshBtn">刷新</button>
+        <button type="button" class="ghost" id="diagCloseBtn" aria-label="关闭">关闭</button>
+      </div>
+    </div>
+    <div class="diag-body" id="diagBody">加载中…</div>
+  </dialog>
+
   <dialog class="alert-dialog" id="offlineDialog" aria-labelledby="offlineDialogTitle">
     <div class="alert-dialog-body">
       <h2 id="offlineDialogTitle">转存结果</h2>
@@ -111,6 +215,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/ui.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -229,7 +229,123 @@ function fillForm(cfg) {
     cfg.offline_115?.wp_path_name ||
     (cid === "0" ? "根目录" : pathLabelForCid(cid));
   setSelectedFolder(cid, pathName);
+  $("apiBaseUrl").value = window.location.origin;
+  setApiKey(cfg.api_key || "");
 }
+
+/* ---- API key (RexHub integration) ---- */
+function updateApiSample() {
+  const el = $("apiSample");
+  if (!el) return;
+  const base = window.location.origin;
+  const key = $("apiKeyValue")?.value.trim() || "<API Key>";
+  el.textContent =
+    `curl -s "${base}/api/rexhub/search?keyword=ubuntu&page=1&page_size=20&mode=smart&wait=10" \\\n` +
+    `  -H "X-API-Key: ${key}"`;
+}
+
+function setApiKey(value) {
+  const input = $("apiKeyValue");
+  if (!input) return;
+  input.value = value || "";
+  input.type = "password";
+  $("apiKeyToggleBtn").textContent = "显示";
+  updateApiSample();
+}
+
+async function copyApiKeyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("API Key 已复制");
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    showToast("API Key 已复制");
+  }
+}
+
+async function requestAPIKey(action) {
+  const res = await fetch("/api/apikey", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+$("apiKeyToggleBtn").addEventListener("click", () => {
+  const input = $("apiKeyValue");
+  if (!input.value.trim()) return;
+  if (input.type === "password") {
+    input.type = "text";
+    $("apiKeyToggleBtn").textContent = "隐藏";
+  } else {
+    input.type = "password";
+    $("apiKeyToggleBtn").textContent = "显示";
+  }
+});
+
+$("apiKeyCopyBtn").addEventListener("click", () => {
+  const key = $("apiKeyValue").value.trim();
+  if (!key) {
+    showToast("尚未生成 API Key", true);
+    return;
+  }
+  copyApiKeyText(key);
+});
+
+$("apiKeyGenBtn").addEventListener("click", async () => {
+  if ($("apiKeyValue").value.trim()) {
+    const ok = await window.RexUI.confirm({
+      title: "重新生成 API Key",
+      message: "重新生成后，旧 API Key 会立即失效，RexHub 侧需要同步更新。",
+      confirmText: "重新生成",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  const btnEl = $("apiKeyGenBtn");
+  btnEl.disabled = true;
+  try {
+    const data = await requestAPIKey("generate");
+    setApiKey(data.api_key || "");
+    $("apiKeyValue").type = "text";
+    $("apiKeyToggleBtn").textContent = "隐藏";
+    showToast("API Key 已生成并保存");
+  } catch (err) {
+    showToast(err.message || "生成失败", true);
+  } finally {
+    btnEl.disabled = false;
+  }
+});
+
+$("apiKeyClearBtn").addEventListener("click", async () => {
+  if (!$("apiKeyValue").value.trim()) return;
+  const ok = await window.RexUI.confirm({
+    title: "清除 API Key",
+    message: "清除后 RexHub 将无法访问本服务接口，可随时重新生成。",
+    confirmText: "清除",
+    danger: true,
+  });
+  if (!ok) return;
+  const btnEl = $("apiKeyClearBtn");
+  btnEl.disabled = true;
+  try {
+    await requestAPIKey("clear");
+    setApiKey("");
+    showToast("API Key 已清除");
+  } catch (err) {
+    showToast(err.message || "清除失败", true);
+  } finally {
+    btnEl.disabled = false;
+  }
+});
 
 async function enrichServerNames() {
   const urls = collectAddresses("met");
@@ -916,6 +1032,54 @@ function closeFolderDialog() {
 $("pick115FolderBtn").addEventListener("click", openFolderPicker);
 $("folderCloseBtn").addEventListener("click", closeFolderDialog);
 $("folderCancelBtn").addEventListener("click", closeFolderDialog);
+
+/* ---- settings routing: entry page (/settings) + detail pages (/settings/<section>) ---- */
+const SETTINGS_SECTIONS = {
+  general: { title: "基础与网络", desc: "出站代理、搜索默认值与引擎端口。" },
+  servers: { title: "服务器连接", desc: "优先/备用服务器、server.met 与 nodes.dat。" },
+  offline115: { title: "115 网盘", desc: "Cookie 与离线保存目录。" },
+  api: { title: "API 接入", desc: "RexHub API Key 与调用示例。" },
+};
+const settingsHome = $("settingsHome");
+const settingsDetail = $("settingsDetail");
+const settingsPanels = Array.from(document.querySelectorAll(".settings-panel"));
+const settingsPanelNames = settingsPanels.map((p) => p.dataset.panel);
+
+function settingsSectionFromLocation() {
+  const path = window.location.pathname.replace(/\/+$/, "");
+  const prefix = "/settings/";
+  if (path.startsWith(prefix)) {
+    const sec = decodeURIComponent(path.slice(prefix.length));
+    if (settingsPanelNames.includes(sec)) return sec;
+  }
+  const hash = window.location.hash.replace(/^#/, "");
+  if (settingsPanelNames.includes(hash)) return hash;
+  return "";
+}
+
+function showSettingsView(section) {
+  if (!section) {
+    if (settingsHome) settingsHome.hidden = false;
+    if (settingsDetail) settingsDetail.hidden = true;
+    document.title = "设置 · P2P Search";
+    return;
+  }
+  if (settingsHome) settingsHome.hidden = true;
+  if (settingsDetail) settingsDetail.hidden = false;
+  for (const panel of settingsPanels) {
+    panel.hidden = panel.dataset.panel !== section;
+  }
+  const meta = SETTINGS_SECTIONS[section] || { title: "设置", desc: "" };
+  $("settingsDetailTitle").textContent = meta.title;
+  $("settingsDetailDesc").textContent = meta.desc;
+  document.title = `${meta.title} · 设置 · P2P Search`;
+}
+
+const initialSection = settingsSectionFromLocation();
+if (initialSection && window.location.pathname.replace(/\/+$/, "") === "/settings") {
+  history.replaceState(null, "", `/settings/${initialSection}`);
+}
+showSettingsView(initialSection);
 
 loadConfig().catch((err) => {
   fields.disabled = true;

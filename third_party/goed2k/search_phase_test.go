@@ -14,8 +14,8 @@ func TestPickKadKeywords(t *testing.T) {
 		{"empty", "   ", nil},
 		{"single", "ubuntu", []string{"ubuntu"}},
 		{"longest first", "movie x264 1080p", []string{"movie", "1080p", "x264"}},
-		{"drops short and dupes", "4k movie movie", []string{"movie"}},
-		{"caps at three", "alpha bravo charlie delta", []string{"charlie", "alpha", "bravo"}},
+		{"keeps 2-char and drops dupes", "4k movie movie", []string{"movie", "4k"}},
+		{"caps at five", "alpha bravo charlie delta echo foxtrot", []string{"charlie", "foxtrot", "alpha", "bravo", "delta"}},
 		{"cjk tokens kept", "体检 报告", []string{"体检", "报告"}},
 	}
 	for _, tc := range cases {

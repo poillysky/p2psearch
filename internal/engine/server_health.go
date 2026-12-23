@@ -27,8 +27,8 @@ type serverHealth struct {
 }
 
 type serverHealthMap struct {
-	mu   sync.Mutex
-	by   map[string]*serverHealth
+	mu sync.Mutex
+	by map[string]*serverHealth
 }
 
 func newServerHealthMap() *serverHealthMap {

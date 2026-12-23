@@ -4,6 +4,12 @@ const btn = $("btn");
 const toast = $("toast");
 const resultsPanel = $("resultsPanel");
 const PAGE_SIZE = 20;
+const TABS_KEY = "p2psearch.tabs.v1";
+const ACTIVE_TAB_KEY = "p2psearch.activeTab.v1";
+const HISTORY_KEY = "p2psearch.history.v1";
+const MAX_TABS = 8;
+const MAX_TAB_RESULTS = 800;
+const MAX_HISTORY = 15;
 
 let toastTimer;
 let searchDefaults = { wait: 25, limit: 0 };
@@ -14,6 +20,229 @@ let liveActive = false;      // tbody currently holds streaming rows, not a page
 let activeSearch = null;     // AbortController of the in-flight search
 let filterType = "all";
 let filterMinSources = 0;
+let filterSize = "all";
+let filterExt = "";
+let filterExclude = "";
+let sortBy = "default";
+let clusterEnabled = false;
+let filterStrict = false;
+const expandedClusters = new Set();
+let filterTokenCache = { query: null, tokens: [] };
+
+let tabs = [];
+let activeTabId = null;
+let searchHistory = [];
+let saveTimer;
+
+function setSearchModeValue(mode) {
+  const input = $("searchMode");
+  if (!input) return;
+  input.value = mode || "smart";
+  if (window.RexUI) window.RexUI.syncSelect(input);
+}
+
+/* ---------- tabs & history persistence ---------- */
+
+function normalizeTab(t) {
+  return {
+    id: String(t.id),
+    query: String(t.query || ""),
+    mode: String(t.mode || "smart"),
+    results: Array.isArray(t.results) ? t.results : [],
+    state: String(t.state || ""),
+    count: Number(t.count || 0),
+    elapsed_ms: Number(t.elapsed_ms || 0),
+    strategy: String(t.strategy || ""),
+    diagnostics: t.diagnostics || null,
+    error: String(t.error || ""),
+    updatedAt: Number(t.updatedAt || Date.now()),
+  };
+}
+
+function activeTab() {
+  return tabs.find((t) => t.id === activeTabId) || null;
+}
+
+function loadTabs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TABS_KEY) || "[]");
+    if (Array.isArray(raw)) tabs = raw.filter((t) => t && t.id && t.query).map(normalizeTab);
+  } catch {
+    tabs = [];
+  }
+  if (tabs.length > MAX_TABS) tabs = tabs.slice(tabs.length - MAX_TABS);
+  activeTabId = localStorage.getItem(ACTIVE_TAB_KEY) || (tabs[tabs.length - 1]?.id ?? null);
+  if (!tabs.some((t) => t.id === activeTabId)) {
+    activeTabId = tabs[tabs.length - 1]?.id ?? null;
+  }
+}
+
+function saveTabsNow() {
+  clearTimeout(saveTimer);
+  try {
+    const slim = tabs.map((t) => ({
+      ...t,
+      results: Array.isArray(t.results) ? t.results.slice(0, MAX_TAB_RESULTS) : [],
+    }));
+    localStorage.setItem(TABS_KEY, JSON.stringify(slim));
+    if (activeTabId) localStorage.setItem(ACTIVE_TAB_KEY, activeTabId);
+    else localStorage.removeItem(ACTIVE_TAB_KEY);
+  } catch {
+    /* localStorage quota or disabled */
+  }
+}
+
+function saveTabsSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveTabsNow, 400);
+}
+
+function loadHistory() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+    if (Array.isArray(raw)) searchHistory = raw.filter((x) => typeof x === "string" && x.trim()).slice(0, MAX_HISTORY);
+  } catch {
+    searchHistory = [];
+  }
+}
+
+function saveHistory() {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(searchHistory.slice(0, MAX_HISTORY)));
+  } catch {
+    /* ignore */
+  }
+}
+
+function pushHistory(q) {
+  const query = String(q || "").trim();
+  if (!query) return;
+  searchHistory = [query, ...searchHistory.filter((x) => x !== query)].slice(0, MAX_HISTORY);
+  saveHistory();
+  renderHistory();
+}
+
+function renderHistory() {
+  const row = $("historyRow");
+  const list = $("historyList");
+  if (!row || !list) return;
+  if (searchHistory.length === 0) {
+    row.hidden = true;
+    list.innerHTML = "";
+    return;
+  }
+  row.hidden = false;
+  list.innerHTML = searchHistory
+    .map((q) => `<button type="button" class="history-chip" data-history="${escapeHtml(q)}">${escapeHtml(q)}</button>`)
+    .join("");
+}
+
+function renderTabs() {
+  const el = $("searchTabs");
+  if (!el) return;
+  if (tabs.length === 0) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML = tabs
+    .map((t) => {
+      const active = t.id === activeTabId;
+      const count = Array.isArray(t.results) ? t.results.length : t.count || 0;
+      const running = t.state === "RUNNING" ? " is-running" : "";
+      return `<div class="search-tab${active ? " is-active" : ""}${running}" role="tab" aria-selected="${active}" data-tab="${escapeHtml(t.id)}">
+        <span class="tab-query" title="${escapeHtml(t.query)}">${escapeHtml(t.query)}</span>
+        <span class="tab-count">${count}</span>
+        <button type="button" class="tab-close" data-close-tab="${escapeHtml(t.id)}" aria-label="关闭标签">×</button>
+      </div>`;
+    })
+    .join("");
+}
+
+function restoreActiveTab() {
+  const tab = activeTab();
+  renderTabs();
+  if (!tab) return;
+  lastResults = tab.results || [];
+  $("q").value = tab.query || "";
+  setSearchModeValue(tab.mode || "smart");
+  currentPage = 1;
+  liveActive = false;
+  expandedClusters.clear();
+  if (lastResults.length > 0) renderPage();
+}
+
+function renderTabEmpty(tab) {
+  if (!tab) {
+    renderInitialEmpty();
+    return;
+  }
+  if (tab.error) {
+    tbody.innerHTML = emptyState("搜索失败", tab.error);
+    return;
+  }
+  if (tab.state && tab.state !== "RUNNING") {
+    tbody.innerHTML = emptyState("没有匹配结果", `状态：${tab.state}。可换关键词、切换搜索模式，或到设置里检查服务器连接。`);
+    return;
+  }
+  renderInitialEmpty();
+}
+
+function activateTab(id) {
+  if (id === activeTabId) return;
+  const tab = tabs.find((t) => t.id === id);
+  if (!tab) return;
+  if (activeSearch) activeSearch.abort();
+  activeTabId = id;
+  lastResults = tab.results || [];
+  $("q").value = tab.query || "";
+  setSearchModeValue(tab.mode || "smart");
+  currentPage = 1;
+  liveActive = false;
+  expandedClusters.clear();
+  renderTabs();
+  saveTabsNow();
+  if (lastResults.length > 0) renderPage();
+  else {
+    hideToolbar();
+    renderTabEmpty(tab);
+  }
+}
+
+function closeTab(id) {
+  const idx = tabs.findIndex((t) => t.id === id);
+  if (idx < 0) return;
+  if (activeSearch && activeTabId === id) activeSearch.abort();
+  tabs.splice(idx, 1);
+  if (activeTabId === id) {
+    const next = tabs[Math.min(idx, tabs.length - 1)] || null;
+    activeTabId = next ? next.id : null;
+    if (next) {
+      lastResults = next.results || [];
+      $("q").value = next.query || "";
+      setSearchModeValue(next.mode || "smart");
+      currentPage = 1;
+      liveActive = false;
+      expandedClusters.clear();
+      if (lastResults.length > 0) renderPage();
+      else {
+        hideToolbar();
+        renderTabEmpty(next);
+      }
+    } else {
+      lastResults = [];
+      currentPage = 1;
+      liveActive = false;
+      hideToolbar();
+      renderInitialEmpty();
+    }
+  }
+  renderTabs();
+  saveTabsNow();
+}
+
+/* ---------- result filtering, sorting & clustering ---------- */
 
 function fileExt(r) {
   const ext = String(r.extension || "").toLowerCase().replace(/^\./, "");
@@ -23,8 +252,50 @@ function fileExt(r) {
   return i >= 0 ? name.slice(i + 1) : "";
 }
 
+function normalizeForFilter(s) {
+  return String(s || "").toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+}
+
+function activeQueryTokens() {
+  const query = String(activeTab()?.query || $("q").value || "");
+  if (filterTokenCache.query === query) return filterTokenCache.tokens;
+  const tokens = query
+    .split(/[\s,;，、；|｜/\\"'()（）[\]{}]+/)
+    .map(normalizeForFilter)
+    .filter(Boolean);
+  filterTokenCache = { query, tokens: [...new Set(tokens)] };
+  return filterTokenCache.tokens;
+}
+
 function matchesFilters(r) {
+  if (filterStrict) {
+    const tokens = activeQueryTokens();
+    if (tokens.length) {
+      const name = normalizeForFilter(r.filename);
+      if (!tokens.every((t) => name.includes(t))) return false;
+    }
+  }
   if (filterMinSources > 0 && (r.sources || 0) < filterMinSources) return false;
+  if (filterSize !== "all") {
+    const size = Number(r.size) || 0;
+    if (filterSize === "lt100" && !(size > 0 && size < 100 * 1024 * 1024)) return false;
+    if (filterSize === "100to1g" && !(size >= 100 * 1024 * 1024 && size < 1024 * 1024 * 1024)) return false;
+    if (filterSize === "1gto4g" && !(size >= 1024 * 1024 * 1024 && size < 4 * 1024 * 1024 * 1024)) return false;
+    if (filterSize === "gt4g" && !(size >= 4 * 1024 * 1024 * 1024)) return false;
+  }
+  if (filterExt) {
+    const wanted = filterExt
+      .toLowerCase()
+      .split(/[,\s]+/)
+      .map((s) => s.replace(/^\./, ""))
+      .filter(Boolean);
+    if (wanted.length && !wanted.includes(fileExt(r))) return false;
+  }
+  if (filterExclude) {
+    const words = filterExclude.toLowerCase().split(/[,\s]+/).filter(Boolean);
+    const name = String(r.filename || "").toLowerCase();
+    if (words.some((w) => name.includes(w))) return false;
+  }
   if (filterType === "all") return true;
   const ext = fileExt(r);
   if (filterType === "video") {
@@ -39,14 +310,92 @@ function matchesFilters(r) {
   return true;
 }
 
-function filteredResults() {
-  if (filterType === "all" && filterMinSources <= 0) return lastResults;
+function baseFiltered() {
   return lastResults.filter(matchesFilters);
 }
 
-function pageCount() {
-  return Math.max(1, Math.ceil(filteredResults().length / PAGE_SIZE));
+function sortedResults(rows) {
+  const arr = rows.slice();
+  switch (sortBy) {
+    case "sources":
+      arr.sort((a, b) => (b.sources || 0) - (a.sources || 0) || (b.complete_sources || 0) - (a.complete_sources || 0));
+      break;
+    case "complete":
+      arr.sort((a, b) => (b.complete_sources || 0) - (a.complete_sources || 0) || (b.sources || 0) - (a.sources || 0));
+      break;
+    case "sizeDesc":
+      arr.sort((a, b) => (b.size || 0) - (a.size || 0));
+      break;
+    case "sizeAsc":
+      arr.sort((a, b) => (a.size || 0) - (b.size || 0));
+      break;
+    case "name":
+      arr.sort((a, b) => String(a.filename || "").localeCompare(String(b.filename || ""), "zh-CN"));
+      break;
+    default:
+      break;
+  }
+  return arr;
 }
+
+function clusterKeyFor(name) {
+  let s = String(name || "").toLowerCase();
+  s = s.replace(/\.[a-z0-9]{2,6}$/, "");
+  return s.replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+}
+
+function buildDisplayRows() {
+  const rows = sortedResults(baseFiltered());
+  if (!clusterEnabled) {
+    return rows.map((item) => ({
+      item,
+      clusterKey: "",
+      clusterSize: 1,
+      variants: [item],
+      isChild: false,
+      isRep: true,
+    }));
+  }
+  const groups = new Map();
+  const order = [];
+  for (const r of rows) {
+    const key = clusterKeyFor(r.filename) || r.hash || r.filename || "";
+    if (!groups.has(key)) {
+      groups.set(key, []);
+      order.push(key);
+    }
+    groups.get(key).push(r);
+  }
+  const out = [];
+  for (const key of order) {
+    const items = groups.get(key);
+    if (items.length === 1) {
+      out.push({ item: items[0], clusterKey: key, clusterSize: 1, variants: items, isChild: false, isRep: true });
+      continue;
+    }
+    const sorted = items.slice().sort((a, b) =>
+      (b.sources || 0) - (a.sources || 0) ||
+      (b.complete_sources || 0) - (a.complete_sources || 0) ||
+      (b.size || 0) - (a.size || 0)
+    );
+    const rep = sorted[0];
+    if (expandedClusters.has(key)) {
+      for (const it of sorted) {
+        out.push({ item: it, clusterKey: key, clusterSize: items.length, variants: sorted, isChild: it !== rep, isRep: it === rep });
+      }
+    } else {
+      out.push({ item: rep, clusterKey: key, clusterSize: items.length, variants: sorted, isChild: false, isRep: true });
+    }
+  }
+  return out;
+}
+
+function pageCount(display) {
+  const n = (display || buildDisplayRows()).length;
+  return Math.max(1, Math.ceil(n / PAGE_SIZE));
+}
+
+/* ---------- rendering ---------- */
 
 function showToast(msg, isError) {
   toast.textContent = msg;
@@ -141,15 +490,15 @@ function renderPager(into, page, totalPages) {
   into.innerHTML = buttons.join("");
 }
 
-function updateToolbar() {
-  const rows = filteredResults();
-  const total = rows.length;
+function updateToolbar(displayArg) {
   const all = lastResults.length;
   if (all === 0) {
     hideToolbar();
     return;
   }
-  const totalPages = pageCount();
+  const display = displayArg || buildDisplayRows();
+  const total = display.length;
+  const totalPages = pageCount(display);
   if (currentPage > totalPages) currentPage = totalPages;
   if (currentPage < 1) currentPage = 1;
 
@@ -229,7 +578,7 @@ function canOffline() {
   return !!(offline115.enabled && offline115.configured);
 }
 
-function rowHtml(r, absIndex, live) {
+function rowHtml(r, absIndex, live, entry) {
   const src = String(r.source || "server").toLowerCase();
   const srcLabel = src === "both" ? "server+kad" : src;
   const offlineBtn = canOffline()
@@ -238,8 +587,19 @@ function rowHtml(r, absIndex, live) {
   const name = String(r.filename || "");
   const size = formatSize(r.size);
   const sources = `${r.sources ?? 0}${r.complete_sources ? " / " + r.complete_sources : ""}`;
+  const clusterSize = entry?.clusterSize || 1;
+  const clusterBadge =
+    clusterSize > 1
+      ? `<span class="cluster-badge" title="相似文件名共 ${clusterSize} 个">相似 ×${clusterSize}</span>`
+      : "";
+  const expanded = entry && clusterSize > 1 && expandedClusters.has(entry.clusterKey);
+  const clusterBtn =
+    clusterSize > 1 && !entry.isChild
+      ? `<button type="button" class="ghost cluster-toggle" data-cluster="${escapeHtml(entry.clusterKey)}">${expanded ? "收起" : `展开 +${clusterSize - 1}`}</button>`
+      : "";
+  const rowClass = `result-row${live ? " live-in" : ""}${entry?.isChild ? " cluster-child" : ""}`;
   return `
-    <tr class="result-row${live ? " live-in" : ""}">
+    <tr class="${rowClass}">
       <td class="name">
         <span class="name-text" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
         <span class="row-meta">
@@ -247,12 +607,14 @@ function rowHtml(r, absIndex, live) {
           <span class="row-meta-sep" aria-hidden="true">·</span>
           <span class="row-meta-sources">${escapeHtml(sources)} 源</span>
           <span class="src-badge src-${escapeHtml(src)}">${escapeHtml(srcLabel)}</span>
+          ${clusterBadge}
         </span>
       </td>
       <td class="num desk-only">${escapeHtml(size)}</td>
       <td class="num desk-only">${escapeHtml(sources)}</td>
       <td class="source desk-only"><span class="src-badge src-${escapeHtml(src)}">${escapeHtml(srcLabel)}</span></td>
       <td class="actions">
+        ${clusterBtn}
         <button type="button" class="ghost copy-btn" data-i="${absIndex}">复制 ed2k</button>
         ${offlineBtn}
       </td>
@@ -264,38 +626,65 @@ function renderPage() {
     hideToolbar();
     return;
   }
-  const rows = filteredResults();
-  if (rows.length === 0) {
-    tbody.innerHTML = emptyState("没有匹配过滤条件", "可切换「全部类型」或降低源数要求。");
-    updateToolbar();
+  const display = buildDisplayRows();
+  if (display.length === 0) {
+    tbody.innerHTML = emptyState("没有匹配过滤条件", "可切换「全部类型」或放宽过滤条件。");
+    updateToolbar(display);
     return;
   }
-  const totalPages = pageCount();
+  const totalPages = pageCount(display);
   if (currentPage > totalPages) currentPage = totalPages;
   const start = (currentPage - 1) * PAGE_SIZE;
-  const slice = rows.slice(start, start + PAGE_SIZE);
+  const slice = display.slice(start, start + PAGE_SIZE);
   tbody.innerHTML = slice
-    .map((r) => {
-      const absIndex = lastResults.indexOf(r);
-      return rowHtml(r, absIndex >= 0 ? absIndex : 0);
+    .map((entry) => {
+      const absIndex = lastResults.indexOf(entry.item);
+      return rowHtml(entry.item, absIndex >= 0 ? absIndex : 0, false, entry);
     })
     .join("");
-  updateToolbar();
+  updateToolbar(display);
 }
 
 function applyResultFilters() {
   filterType = $("filterType")?.value || "all";
   filterMinSources = Number($("filterMinSources")?.value || 0) || 0;
+  filterSize = $("filterSize")?.value || "all";
+  sortBy = $("sortBy")?.value || "default";
+  filterExt = $("filterExt")?.value.trim() || "";
+  filterExclude = $("filterExclude")?.value.trim() || "";
+  clusterEnabled = !!$("clusterToggle")?.checked;
+  filterStrict = !!$("filterStrict")?.checked;
   currentPage = 1;
+  expandedClusters.clear();
   if (!liveActive && lastResults.length > 0) renderPage();
 }
 
 $("filterType").addEventListener("change", applyResultFilters);
 $("filterMinSources").addEventListener("change", applyResultFilters);
+$("filterSize").addEventListener("change", applyResultFilters);
+$("sortBy").addEventListener("change", applyResultFilters);
+$("clusterToggle").addEventListener("change", applyResultFilters);
+$("filterStrict").addEventListener("change", applyResultFilters);
+
+let filterTextTimer;
+function onFilterTextInput() {
+  clearTimeout(filterTextTimer);
+  filterTextTimer = setTimeout(applyResultFilters, 250);
+}
+$("filterExt").addEventListener("input", onFilterTextInput);
+$("filterExclude").addEventListener("input", onFilterTextInput);
 
 // One delegated listener survives every re-render, so streaming updates do not
 // have to re-bind buttons on each appended row.
 tbody.addEventListener("click", (e) => {
+  const clusterEl = e.target.closest("button[data-cluster]");
+  if (clusterEl) {
+    const key = clusterEl.dataset.cluster;
+    if (expandedClusters.has(key)) expandedClusters.delete(key);
+    else expandedClusters.add(key);
+    if (!liveActive) renderPage();
+    return;
+  }
   const copyEl = e.target.closest("button[data-i]");
   if (copyEl) {
     const item = lastResults[Number(copyEl.dataset.i)];
@@ -327,6 +716,35 @@ function onPagerClick(e) {
 }
 
 $("pager").addEventListener("click", onPagerClick);
+
+/* ---------- tabs & history events ---------- */
+
+$("searchTabs").addEventListener("click", (e) => {
+  const closeEl = e.target.closest("[data-close-tab]");
+  if (closeEl) {
+    closeTab(closeEl.dataset.closeTab);
+    return;
+  }
+  const tabEl = e.target.closest("[data-tab]");
+  if (tabEl) activateTab(tabEl.dataset.tab);
+});
+
+$("historyList").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-history]");
+  if (!chip) return;
+  const q = chip.dataset.history;
+  $("q").value = q;
+  startSearch(q, $("searchMode").value || "smart");
+});
+
+$("clearHistoryBtn").addEventListener("click", () => {
+  searchHistory = [];
+  saveHistory();
+  renderHistory();
+  showToast("已清空搜索历史");
+});
+
+/* ---------- 115 offline ---------- */
 
 async function loadOffline115() {
   try {
@@ -410,6 +828,126 @@ $("offlineDialog").addEventListener("click", (e) => {
   if (e.target === $("offlineDialog")) $("offlineDialog").close();
 });
 
+/* ---------- diagnostics ---------- */
+
+async function loadDiagnostics() {
+  const body = $("diagBody");
+  if (body) body.innerHTML = `<p class="diag-loading">加载中…</p>`;
+  try {
+    const res = await fetch("/api/diagnostics");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    renderDiagnostics(data);
+  } catch (err) {
+    if (body) body.innerHTML = `<p class="diag-error">诊断失败：${escapeHtml(err.message || String(err))}</p>`;
+  }
+}
+
+function renderDiagnostics(data) {
+  const st = data.status || {};
+  const ls = data.last_search;
+  const servers = Array.isArray(st.servers_detail) ? st.servers_detail : [];
+  let html = "";
+
+  html += `<section class="diag-section"><h3>网络</h3><div class="diag-grid">
+    <div><span>就绪</span><strong>${st.ready ? "是" : "否"}</strong></div>
+    <div><span>High / Low ID</span><strong>${st.id_class === "HIGH_ID" ? "High ID" : st.id_class === "LOW_ID" ? "Low ID" : "未知"}${st.client_id ? ` (${st.client_id})` : ""}</strong></div>
+    <div><span>TCP / UDP 端口</span><strong>${st.tcp_port ?? "-"} / ${st.udp_port ?? "-"}</strong></div>
+    <div><span>已连服务器</span><strong>${st.connected_count ?? 0} / ${st.configured_count ?? 0}</strong></div>
+    <div><span>KAD 节点</span><strong>${st.dht_enabled ? (st.dht_nodes ?? 0) : "关闭"}</strong></div>
+    <div><span>代理</span><strong>${st.proxy ? escapeHtml(st.proxy) : "直连"}</strong></div>
+  </div></section>`;
+
+  html += `<section class="diag-section"><h3>服务器状态（${servers.length}）</h3>`;
+  if (!servers.length) {
+    html += `<p class="diag-empty">暂无已连接的服务器。</p>`;
+  } else {
+    html += `<div class="diag-table-wrap"><table class="diag-table"><thead><tr><th>地址</th><th>名称</th><th>ID</th><th>用户</th><th>文件</th><th>UDP</th></tr></thead><tbody>${servers
+      .map(
+        (s) => `<tr><td class="mono">${escapeHtml(s.address || "-")}</td><td>${escapeHtml(s.name || "-")}</td><td>${escapeHtml(s.id_class || "-")}</td><td>${s.users ?? "-"}</td><td>${s.files ?? "-"}</td><td>${s.udp_stats_valid ? `${s.udp_users ?? 0} / ${s.udp_files ?? 0}` : "-"}</td></tr>`
+      )
+      .join("")}</tbody></table></div>`;
+  }
+  html += `</section>`;
+
+  html += `<section class="diag-section"><h3>最近一次搜索</h3>`;
+  if (!ls) {
+    html += `<p class="diag-empty">本次运行还没有搜索记录。</p>`;
+  } else {
+    const d = ls.diagnostics || {};
+    const hits = d.server_hits ? Object.entries(d.server_hits) : [];
+    html += `<div class="diag-grid">
+      <div><span>关键词</span><strong>${escapeHtml(ls.query || "-")}</strong></div>
+      <div><span>模式 / 范围</span><strong>${escapeHtml(ls.mode || "-")} / ${escapeHtml(d.scope || "-")}</strong></div>
+      <div><span>状态 / 条数</span><strong>${escapeHtml(ls.state || "-")} · ${ls.count ?? 0} 条</strong></div>
+      <div><span>耗时</span><strong>${((ls.elapsed_ms || 0) / 1000).toFixed(1)}s</strong></div>
+      <div><span>补搜轮次</span><strong>${d.enrich_passes ?? 0}${Array.isArray(d.charsets) && d.charsets.length ? " · " + escapeHtml(d.charsets.join("/")) : ""}</strong></div>
+      <div><span>结果来源</span><strong>服务器 ${d.server_results ?? 0} · KAD ${d.kad_results ?? 0} · 双源 ${d.both_results ?? 0}</strong></div>
+      <div><span>Global UDP</span><strong>${d.global_targets ?? 0} 目标 · 原始 ${d.global_hits ?? 0} 条</strong></div>
+      <div><span>KAD 节点</span><strong>${d.kad_nodes ?? 0}</strong></div>
+    </div>`;
+    if (hits.length) {
+      html += `<h4>各服务器原始返回</h4><div class="diag-table-wrap"><table class="diag-table"><thead><tr><th>服务器</th><th>原始条数</th></tr></thead><tbody>${hits
+        .map(([addr, n]) => `<tr><td class="mono">${escapeHtml(addr)}</td><td>${n}</td></tr>`)
+        .join("")}</tbody></table></div>`;
+    }
+    if (ls.error) html += `<p class="diag-error">${escapeHtml(ls.error)}</p>`;
+  }
+  html += `</section>`;
+
+  const body = $("diagBody");
+  if (body) body.innerHTML = html;
+}
+
+function openDiagnostics() {
+  const dialog = $("diagDialog");
+  if (!dialog.open) dialog.showModal();
+  loadDiagnostics();
+}
+
+$("diagBtn").addEventListener("click", openDiagnostics);
+$("diagRefreshBtn").addEventListener("click", loadDiagnostics);
+$("diagCloseBtn").addEventListener("click", () => {
+  const dialog = $("diagDialog");
+  if (dialog.open) dialog.close();
+});
+$("diagDialog").addEventListener("click", (e) => {
+  if (e.target === $("diagDialog")) $("diagDialog").close();
+});
+
+/* ---------- watch quick add ---------- */
+
+$("watchBtn").addEventListener("click", async () => {
+  const query = $("q").value.trim();
+  if (!query) {
+    showToast("先输入关键词", true);
+    return;
+  }
+  const mode = $("searchMode").value || "smart";
+  const btnEl = $("watchBtn");
+  btnEl.disabled = true;
+  try {
+    const res = await fetch("/api/watch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query, mode, interval_sec: 300 }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    showToast("已加入关注，后台每 5 分钟补搜");
+    btnEl.textContent = "已关注";
+    setTimeout(() => {
+      btnEl.textContent = "关注此词";
+    }, 1500);
+  } catch (err) {
+    showToast(err.message || "加入关注失败", true);
+  } finally {
+    btnEl.disabled = false;
+  }
+});
+
+/* ---------- config & status ---------- */
+
 async function loadDefaults() {
   try {
     const res = await fetch("/api/config");
@@ -424,7 +962,6 @@ async function loadDefaults() {
     /* keep defaults */
   }
   await loadOffline115();
-  renderInitialEmpty();
 }
 
 function renderInitialEmpty() {
@@ -447,6 +984,12 @@ async function refreshStatus() {
     $("brandSignal").classList.toggle("live", ok);
     $("dhtNodes").textContent = data.dht_enabled ? (data.dht_nodes ?? 0) : "关闭";
     $("serverCount").textContent = data.connected_count ?? "-";
+    const idEl = $("idClass");
+    if (idEl) {
+      const cls = data.id_class || "";
+      idEl.textContent = cls === "HIGH_ID" ? "High" : cls === "LOW_ID" ? "Low" : "-";
+      idEl.title = cls ? `${cls}${data.client_id ? " · " + data.client_id : ""}` : "";
+    }
   } catch {
     $("readyDot").classList.remove("ok", "searching");
     $("readyText").textContent = "无法连接";
@@ -480,8 +1023,9 @@ async function copyText(text, button) {
 
 function renderResults(data) {
   liveActive = false;
-  lastResults = Array.isArray(data.results) ? data.results : [];
+  lastResults = Array.isArray(data.results) ? data.results : lastResults;
   currentPage = 1;
+  expandedClusters.clear();
   if (lastResults.length === 0) {
     hideToolbar();
     const running = String(data.state || "").toUpperCase() === "RUNNING";
@@ -532,8 +1076,8 @@ const SSE_FRAME_SEP = /\r?\n\r?\n/;
 // streamSearch drives /api/search/stream. It reads the response body as it
 // arrives, so hits show up while the search is still querying servers/KAD.
 async function streamSearch(query, opts) {
-  const { wait, limit, signal, onProgress, onDone, onServerError } = opts;
-  const qs = `q=${encodeURIComponent(query)}&wait=${wait}&limit=${limit}`;
+  const { wait, limit, mode, signal, onProgress, onDone, onServerError } = opts;
+  const qs = `q=${encodeURIComponent(query)}&wait=${wait}&limit=${limit}&mode=${encodeURIComponent(mode || "smart")}`;
   const res = await fetch(`/api/search/stream?${qs}`, {
     headers: { Accept: "text/event-stream" },
     signal,
@@ -582,8 +1126,8 @@ async function streamSearch(query, opts) {
 // streamSearchFallback keeps old browsers (and any client without streaming
 // fetch) working against the original buffered endpoint.
 async function streamSearchFallback(query, opts) {
-  const { wait, limit, signal, onDone, onServerError } = opts;
-  const qs = `q=${encodeURIComponent(query)}&wait=${wait}&limit=${limit}`;
+  const { wait, limit, mode, signal, onDone, onServerError } = opts;
+  const qs = `q=${encodeURIComponent(query)}&wait=${wait}&limit=${limit}&mode=${encodeURIComponent(mode || "smart")}`;
   const res = await fetch(`/api/search?${qs}`, { signal });
   let data = {};
   try {
@@ -599,67 +1143,163 @@ async function streamSearchFallback(query, opts) {
   return true;
 }
 
-$("form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const q = $("q").value.trim();
-  if (!q) return;
+/* ---------- search execution ---------- */
 
-  // A new query always supersedes the previous one.
+function startSearch(query, mode) {
+  query = String(query || "").trim();
+  if (!query) return;
   if (activeSearch) activeSearch.abort();
-  const ctrl = new AbortController();
-  activeSearch = ctrl;
 
-  setSearchBusy(true);
-  hideToolbar();
-  lastResults = [];
+  const tab = {
+    id: "t" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    query,
+    mode: mode || "smart",
+    results: [],
+    state: "RUNNING",
+    count: 0,
+    elapsed_ms: 0,
+    strategy: "",
+    diagnostics: null,
+    error: "",
+    updatedAt: Date.now(),
+  };
+  tabs.push(tab);
+  if (tabs.length > MAX_TABS) tabs = tabs.slice(tabs.length - MAX_TABS);
+  activeTabId = tab.id;
+  lastResults = tab.results;
   currentPage = 1;
   liveActive = false;
+  expandedClusters.clear();
+  $("q").value = query;
+  setSearchModeValue(tab.mode);
+  pushHistory(query);
+  renderTabs();
+  saveTabsSoon();
+
+  const ctrl = new AbortController();
+  activeSearch = ctrl;
+  setSearchBusy(true);
+  hideToolbar();
   tbody.innerHTML = skeletonRows(5);
 
   const wait = Math.min(searchDefaults.wait || 25, 30);
   const limit = searchDefaults.limit > 0 ? searchDefaults.limit : 0;
 
-  try {
-    const finished = await streamSearch(q, {
-      wait,
-      limit,
-      signal: ctrl.signal,
-      onProgress: (p) => {
-        appendLiveRows(p.delta);
-        showLiveProgress(p);
-      },
-      onDone: (resp) => {
-        renderResults(resp);
-        if (resp.count > 0) {
-          showToast(`搜索完成 · ${resp.count} 条 · ${resp.elapsed_ms} ms`);
-        } else {
-          showToast("没有匹配结果", true);
-        }
-      },
-      onServerError: (d) => {
+  (async () => {
+    try {
+      const finished = await streamSearch(query, {
+        wait,
+        limit,
+        mode: tab.mode,
+        signal: ctrl.signal,
+        onProgress: (p) => {
+          if (activeTabId !== tab.id) return;
+          appendLiveRows(p.delta);
+          showLiveProgress(p);
+          tab.count = p.count ?? tab.results.length;
+          tab.elapsed_ms = p.elapsed_ms ?? tab.elapsed_ms;
+          tab.strategy = p.strategy || tab.strategy;
+          tab.updatedAt = Date.now();
+          renderTabs();
+          saveTabsSoon();
+        },
+        onDone: (resp) => {
+          const results = Array.isArray(resp.results) ? resp.results : [];
+          tab.results = results;
+          tab.state = resp.state || "FINISHED";
+          tab.count = resp.count ?? results.length;
+          tab.elapsed_ms = resp.elapsed_ms ?? tab.elapsed_ms;
+          tab.strategy = resp.strategy || "";
+          tab.diagnostics = resp.diagnostics || null;
+          tab.error = resp.error || "";
+          tab.updatedAt = Date.now();
+          if (activeTabId === tab.id) {
+            lastResults = results;
+            renderResults(resp);
+            if (resp.count > 0) {
+              showToast(`搜索完成 · ${resp.count} 条 · ${resp.elapsed_ms} ms`);
+            } else {
+              showToast("没有匹配结果", true);
+            }
+          }
+          renderTabs();
+          saveTabsNow();
+        },
+        onServerError: (d) => {
+          tab.state = "ERROR";
+          tab.error = d?.error || "未知错误";
+          tab.updatedAt = Date.now();
+          if (activeTabId === tab.id) {
+            hideToolbar();
+            tbody.innerHTML = emptyState("搜索失败", tab.error);
+            showToast(d?.status === 409 ? "已有搜索正在进行" : "搜索失败", true);
+          }
+          renderTabs();
+          saveTabsNow();
+        },
+      });
+      if (finished === false && liveActive && activeTabId === tab.id) {
+        // The stream closed without a terminal event; keep what we already have.
+        tab.results = lastResults;
+        tab.state = "STOPPED";
+        tab.updatedAt = Date.now();
+        renderResults({ results: lastResults, state: "STOPPED" });
+        renderTabs();
+        saveTabsNow();
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        tab.state = "STOPPED";
+        tab.updatedAt = Date.now();
+        saveTabsSoon();
+        return;
+      }
+      tab.state = "ERROR";
+      tab.error = err.message || String(err);
+      tab.updatedAt = Date.now();
+      if (activeTabId === tab.id) {
         hideToolbar();
-        tbody.innerHTML = emptyState("搜索失败", d?.error || "未知错误");
-        showToast(d?.status === 409 ? "已有搜索正在进行" : "搜索失败", true);
-      },
-    });
-    if (finished === false && liveActive) {
-      // The stream closed without a terminal event; keep what we already have.
-      renderResults({ results: lastResults, state: "STOPPED" });
+        tbody.innerHTML = emptyState("搜索失败", tab.error);
+        showToast("搜索失败", true);
+      }
+      renderTabs();
+      saveTabsNow();
+    } finally {
+      if (activeSearch === ctrl) {
+        activeSearch = null;
+        setSearchBusy(false);
+        refreshStatus();
+      }
     }
-  } catch (err) {
-    if (err?.name === "AbortError") return;
-    hideToolbar();
-    tbody.innerHTML = emptyState("搜索失败", err.message || String(err));
-    showToast("搜索失败", true);
-  } finally {
-    if (activeSearch === ctrl) {
-      activeSearch = null;
-      setSearchBusy(false);
-      refreshStatus();
-    }
-  }
+  })();
+}
+
+$("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  if (!q) return;
+  startSearch(q, $("searchMode").value || "smart");
 });
 
-loadDefaults();
-refreshStatus();
-setInterval(refreshStatus, 5000);
+/* ---------- init ---------- */
+
+function init() {
+  loadHistory();
+  loadTabs();
+  restoreActiveTab();
+  renderHistory();
+  loadDefaults().then(() => {
+    const tab = activeTab();
+    if (activeTabId && lastResults.length > 0) {
+      renderPage();
+    } else if (tab) {
+      renderTabEmpty(tab);
+    } else {
+      renderInitialEmpty();
+    }
+  });
+  refreshStatus();
+  setInterval(refreshStatus, 5000);
+}
+
+init();

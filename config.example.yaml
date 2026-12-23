@@ -43,3 +43,6 @@ offline_115:
     cookie: ""
     wp_path_id: "0"
     wp_path_name: 根目录
+api:
+    # RexHub 接入用 API Key，可在设置页一键生成。
+    key: ""

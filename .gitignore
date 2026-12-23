@@ -1,6 +1,7 @@
 bin/
 dist/
-data/
+refs/
+/data/
 .tools/
 .workbuddy/
 *.exe
@@ -12,3 +13,5 @@ data/
 # Local runtime config may contain 115 cookies / proxy secrets.
 config.yaml
 *.local.yaml
+watches.json
+watches.json.tmp

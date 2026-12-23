@@ -61,6 +61,11 @@ type File struct {
 	} `yaml:"search"`
 
 	Offline115 cloud115.Config `yaml:"offline_115"`
+
+	API struct {
+		// Key protects the RexHub integration endpoints (/api/rexhub/*).
+		Key string `yaml:"key"`
+	} `yaml:"api"`
 }
 
 // App is the runtime config used by main/engine/api.
@@ -83,6 +88,7 @@ type App struct {
 	DefaultLimit       int
 	MaxLimit           int
 	Offline115         cloud115.Config
+	APIKey             string
 }
 
 // Default returns MVP defaults aligned with the project plan.
@@ -154,6 +160,7 @@ func defaultFile() File {
 	f.Search.DefaultLimit = a.DefaultLimit
 	f.Search.MaxLimit = a.MaxLimit
 	f.Offline115 = a.Offline115
+	f.API.Key = a.APIKey
 	return f
 }
 
@@ -176,6 +183,7 @@ func fileToApp(f File) App {
 		DefaultLimit:       f.Search.DefaultLimit,
 		MaxLimit:           f.Search.MaxLimit,
 		Offline115:         f.Offline115,
+		APIKey:             strings.TrimSpace(f.API.Key),
 	}
 	return app
 }
@@ -219,6 +227,9 @@ func applyEnv(app *App) {
 	}
 	if v := envOr("GOED2K_KAD_NODES_DAT", ""); v != "" {
 		app.NodesDatURLs = bootstrap.SplitCommaList(v)
+	}
+	if v := envOr("P2PSEARCH_API_KEY", ""); v != "" {
+		app.APIKey = strings.TrimSpace(v)
 	}
 }
 
@@ -270,6 +281,7 @@ func normalize(app *App) {
 	if strings.TrimSpace(app.Offline115.WPPathID) == "" {
 		app.Offline115.WPPathID = "0"
 	}
+	app.APIKey = strings.TrimSpace(app.APIKey)
 }
 
 // BootstrapConfig maps App into goed2k bootstrap.Config.
@@ -324,84 +336,87 @@ func (a App) ClampLimit(limit int) int {
 
 // PublicView is the JSON shape for the settings UI / API.
 type PublicView struct {
-	ConfigPath         string   `json:"config_path"`
-	HTTPAddr           string   `json:"http_addr"`
-	ProxyURL           string   `json:"proxy_url"`
-	ListenPort         int      `json:"listen_port"`
-	UDPPort            int      `json:"udp_port"`
-	EnableKAD          bool     `json:"enable_kad"`
-	EnableUPnP         bool     `json:"enable_upnp"`
-	Servers            []string `json:"servers"`
-	AllServers         []string `json:"all_servers"`
-	ServerMetURLs      []string `json:"server_met_urls"`
-	NodesDatURLs       []string `json:"nodes_dat_urls"`
-	MaxPriorityServers int      `json:"max_priority_servers"`
-	MaxTotalServers    int      `json:"max_total_servers"`
-	RefreshHours       int      `json:"refresh_hours"`
-	DefaultWaitSec     int      `json:"default_wait_sec"`
-	DefaultLimit       int      `json:"default_limit"`
-	MaxLimit           int      `json:"max_limit"`
-	Offline115Enabled  bool     `json:"offline_115_enabled"`
-	Offline115Cookie   string   `json:"offline_115_cookie"`
-	Offline115WPPathID string   `json:"offline_115_wp_path_id"`
-	Offline115WPPathName string `json:"offline_115_wp_path_name"`
-	Offline115         cloud115.Status `json:"offline_115"`
-	RestartRequired    bool     `json:"restart_required,omitempty"`
-	Applied            []string `json:"applied,omitempty"`
-	NeedRestart        []string `json:"need_restart,omitempty"`
-	Note               string   `json:"note,omitempty"`
+	ConfigPath           string          `json:"config_path"`
+	HTTPAddr             string          `json:"http_addr"`
+	ProxyURL             string          `json:"proxy_url"`
+	ListenPort           int             `json:"listen_port"`
+	UDPPort              int             `json:"udp_port"`
+	EnableKAD            bool            `json:"enable_kad"`
+	EnableUPnP           bool            `json:"enable_upnp"`
+	Servers              []string        `json:"servers"`
+	AllServers           []string        `json:"all_servers"`
+	ServerMetURLs        []string        `json:"server_met_urls"`
+	NodesDatURLs         []string        `json:"nodes_dat_urls"`
+	MaxPriorityServers   int             `json:"max_priority_servers"`
+	MaxTotalServers      int             `json:"max_total_servers"`
+	RefreshHours         int             `json:"refresh_hours"`
+	DefaultWaitSec       int             `json:"default_wait_sec"`
+	DefaultLimit         int             `json:"default_limit"`
+	MaxLimit             int             `json:"max_limit"`
+	Offline115Enabled    bool            `json:"offline_115_enabled"`
+	Offline115Cookie     string          `json:"offline_115_cookie"`
+	Offline115WPPathID   string          `json:"offline_115_wp_path_id"`
+	Offline115WPPathName string          `json:"offline_115_wp_path_name"`
+	Offline115           cloud115.Status `json:"offline_115"`
+	APIKey               string          `json:"api_key"`
+	RestartRequired      bool            `json:"restart_required,omitempty"`
+	Applied              []string        `json:"applied,omitempty"`
+	NeedRestart          []string        `json:"need_restart,omitempty"`
+	Note                 string          `json:"note,omitempty"`
 }
 
 // Public returns a settings-safe view of the current app config.
 func (a App) Public() PublicView {
 	return PublicView{
-		ConfigPath:         a.ConfigPath,
-		HTTPAddr:           a.HTTPAddr,
-		ProxyURL:           a.ProxyURL,
-		ListenPort:         a.ListenPort,
-		UDPPort:            a.UDPPort,
-		EnableKAD:          a.EnableKAD,
-		EnableUPnP:         a.EnableUPnP,
-		Servers:            append([]string(nil), a.Servers...),
-		AllServers:         append([]string(nil), a.AllServers...),
-		ServerMetURLs:      append([]string(nil), a.ServerMetURLs...),
-		NodesDatURLs:       append([]string(nil), a.NodesDatURLs...),
-		MaxPriorityServers: a.MaxPriorityServers,
-		MaxTotalServers:    a.MaxTotalServers,
-		RefreshHours:       int(a.RefreshInterval / time.Hour),
-		DefaultWaitSec:     int(a.DefaultWait / time.Second),
-		DefaultLimit:       a.DefaultLimit,
-		MaxLimit:           a.MaxLimit,
-		Offline115Enabled:  a.Offline115.Enabled,
-		Offline115Cookie:   a.Offline115.Cookie,
-		Offline115WPPathID: a.Offline115.WPPathID,
+		ConfigPath:           a.ConfigPath,
+		HTTPAddr:             a.HTTPAddr,
+		ProxyURL:             a.ProxyURL,
+		ListenPort:           a.ListenPort,
+		UDPPort:              a.UDPPort,
+		EnableKAD:            a.EnableKAD,
+		EnableUPnP:           a.EnableUPnP,
+		Servers:              append([]string(nil), a.Servers...),
+		AllServers:           append([]string(nil), a.AllServers...),
+		ServerMetURLs:        append([]string(nil), a.ServerMetURLs...),
+		NodesDatURLs:         append([]string(nil), a.NodesDatURLs...),
+		MaxPriorityServers:   a.MaxPriorityServers,
+		MaxTotalServers:      a.MaxTotalServers,
+		RefreshHours:         int(a.RefreshInterval / time.Hour),
+		DefaultWaitSec:       int(a.DefaultWait / time.Second),
+		DefaultLimit:         a.DefaultLimit,
+		MaxLimit:             a.MaxLimit,
+		Offline115Enabled:    a.Offline115.Enabled,
+		Offline115Cookie:     a.Offline115.Cookie,
+		Offline115WPPathID:   a.Offline115.WPPathID,
 		Offline115WPPathName: a.Offline115.WPPathName,
-		Offline115:         a.Offline115.PublicStatus(),
-		Note:               "代理 / 服务器 / server.met / nodes.dat / 搜索参数 / 115 网盘保存后立即生效；TCP/UDP 端口、KAD、UPnP 仍需重启。",
+		Offline115:           a.Offline115.PublicStatus(),
+		APIKey:               a.APIKey,
+		Note:                 "代理 / 服务器 / server.met / nodes.dat / 搜索参数 / 115 网盘保存后立即生效；TCP/UDP 端口、KAD、UPnP 仍需重启。",
 	}
 }
 
 // UpdateRequest is the JSON body for PUT /api/config.
 type UpdateRequest struct {
-	ProxyURL           *string  `json:"proxy_url"`
-	ListenPort         *int     `json:"listen_port"`
-	UDPPort            *int     `json:"udp_port"`
-	EnableKAD          *bool    `json:"enable_kad"`
-	EnableUPnP         *bool    `json:"enable_upnp"`
-	Servers            []string `json:"servers"`
-	AllServers         []string `json:"all_servers"`
-	ServerMetURLs      []string `json:"server_met_urls"`
-	NodesDatURLs       []string `json:"nodes_dat_urls"`
-	MaxPriorityServers *int     `json:"max_priority_servers"`
-	MaxTotalServers    *int     `json:"max_total_servers"`
-	RefreshHours       *int     `json:"refresh_hours"`
-	DefaultWaitSec     *int     `json:"default_wait_sec"`
-	DefaultLimit       *int     `json:"default_limit"`
-	MaxLimit           *int     `json:"max_limit"`
-	Offline115Enabled  *bool    `json:"offline_115_enabled"`
-	Offline115Cookie   *string  `json:"offline_115_cookie"`
-	Offline115WPPathID *string  `json:"offline_115_wp_path_id"`
-	Offline115WPPathName *string `json:"offline_115_wp_path_name"`
+	ProxyURL             *string  `json:"proxy_url"`
+	ListenPort           *int     `json:"listen_port"`
+	UDPPort              *int     `json:"udp_port"`
+	EnableKAD            *bool    `json:"enable_kad"`
+	EnableUPnP           *bool    `json:"enable_upnp"`
+	Servers              []string `json:"servers"`
+	AllServers           []string `json:"all_servers"`
+	ServerMetURLs        []string `json:"server_met_urls"`
+	NodesDatURLs         []string `json:"nodes_dat_urls"`
+	MaxPriorityServers   *int     `json:"max_priority_servers"`
+	MaxTotalServers      *int     `json:"max_total_servers"`
+	RefreshHours         *int     `json:"refresh_hours"`
+	DefaultWaitSec       *int     `json:"default_wait_sec"`
+	DefaultLimit         *int     `json:"default_limit"`
+	MaxLimit             *int     `json:"max_limit"`
+	Offline115Enabled    *bool    `json:"offline_115_enabled"`
+	Offline115Cookie     *string  `json:"offline_115_cookie"`
+	Offline115WPPathID   *string  `json:"offline_115_wp_path_id"`
+	Offline115WPPathName *string  `json:"offline_115_wp_path_name"`
+	APIKey               *string  `json:"api_key"`
 }
 
 // ApplyUpdate merges a settings update into the runtime app.
@@ -463,6 +478,9 @@ func (a *App) ApplyUpdate(req UpdateRequest) {
 	if req.Offline115WPPathName != nil {
 		a.Offline115.WPPathName = strings.TrimSpace(*req.Offline115WPPathName)
 	}
+	if req.APIKey != nil {
+		a.APIKey = strings.TrimSpace(*req.APIKey)
+	}
 	normalize(a)
 }
 
@@ -490,6 +508,7 @@ func (a App) Save() error {
 	f.Search.DefaultLimit = a.DefaultLimit
 	f.Search.MaxLimit = a.MaxLimit
 	f.Offline115 = a.Offline115
+	f.API.Key = a.APIKey
 
 	data, err := yaml.Marshal(&f)
 	if err != nil {

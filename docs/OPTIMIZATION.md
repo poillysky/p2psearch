@@ -74,6 +74,14 @@
 - [x] P0-2：enrich 最多 3 轮，扩连 + 编码轮换，平台期退出
 - [x] P0-3：结果工具栏过滤（类型 + 最小源数）
 - [x] 编译重启冒烟
+- [x] P1-4：Local / Global / Kad / 智能搜索模式（服务端 Scope 切换，固定模式单轮不扩网）
+- [x] P1-5：搜索诊断（各服务器原始返回条数、Global 命中、补搜轮次、编码轮换）
+- [x] P1-6：结果排序（源数 / 完整源 / 大小 / 文件名）与近似文件名聚类折叠
+- [x] P2-7：搜索历史 + 多标签页（localStorage 持久化）
+- [x] P2-8：关注词后台定时补搜（去重累计、持久化、前台搜索可抢占）
+- [x] P2-9：High / Low ID、端口与服务器明细诊断（`/api/diagnostics`）
+- [x] RexHub API 接入：`/api/rexhub/search`（兼容 RexHub ScopeSearchItem）、`/search/scope` 别名、API Key 生成与设置页管理
+- [x] 搜索质量 8 项：相关性排序/严格全词、KAD 短词与 5 token、RexHub 分页缓存、扩展名/类型补全、limit 状态修复、查询规范化与长度限制、自适应 Global/TCP 补搜、同 hash 更优文件名合并
 
 ## 5. 成功标准
 

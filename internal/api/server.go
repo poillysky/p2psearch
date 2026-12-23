@@ -20,17 +20,21 @@ import (
 
 // Server serves the search API and static web UI.
 type Server struct {
-	Engine *engine.Engine
-	App    *config.App
-	WebFS  fs.FS
+	Engine  *engine.Engine
+	App     *config.App
+	Watches *engine.WatchManager
+	WebFS   fs.FS
 
-	mu sync.RWMutex
+	mu              sync.RWMutex
+	rexHubCache     *rexHubSearchCache
+	rexHubCacheOnce sync.Once
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("GET /api/search", s.handleSearch)
 	mux.HandleFunc("GET /api/search/stream", s.handleSearchStream)
 	mux.HandleFunc("GET /search", s.handleSearch)
@@ -45,28 +49,38 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/115/folders", s.handle115Folders)
 	mux.HandleFunc("POST /api/115/folders", s.handle115Folders)
 	mux.HandleFunc("POST /api/115/offline", s.handle115Offline)
+	mux.HandleFunc("POST /api/apikey", s.handleAPIKey)
+	mux.HandleFunc("GET /api/rexhub/search", s.requireAPIKey(s.handleRexHubSearch))
+	mux.HandleFunc("GET /search/scope", s.requireAPIKey(s.handleRexHubSearch))
+	mux.HandleFunc("GET /api/rexhub/ping", s.requireAPIKey(s.handleRexHubPing))
+	mux.HandleFunc("GET /api/watch", s.handleWatchList)
+	mux.HandleFunc("POST /api/watch", s.handleWatchAdd)
+	mux.HandleFunc("GET /api/watch/results", s.handleWatchResults)
+	mux.HandleFunc("POST /api/watch/run", s.handleWatchRun)
+	mux.HandleFunc("POST /api/watch/toggle", s.handleWatchToggle)
+	mux.HandleFunc("DELETE /api/watch/{id}", s.handleWatchDelete)
 
 	if s.WebFS != nil {
-		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, s.WebFS, "index.html")
-		})
-		mux.HandleFunc("GET /settings", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, s.WebFS, "settings.html")
-		})
-		mux.HandleFunc("GET /settings.html", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, s.WebFS, "settings.html")
-		})
-		mux.HandleFunc("GET /app.js", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, s.WebFS, "app.js")
-		})
-		mux.HandleFunc("GET /settings.js", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, s.WebFS, "settings.js")
-		})
-		mux.HandleFunc("GET /style.css", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, s.WebFS, "style.css")
-		})
+		mux.HandleFunc("GET /{$}", s.serveWebFile("index.html"))
+		mux.HandleFunc("GET /settings", s.serveWebFile("settings.html"))
+		mux.HandleFunc("GET /settings.html", s.serveWebFile("settings.html"))
+		mux.HandleFunc("GET /settings/{section}", s.serveWebFile("settings.html"))
+		mux.HandleFunc("GET /watch", s.serveWebFile("watch.html"))
+		mux.HandleFunc("GET /watch.html", s.serveWebFile("watch.html"))
+		mux.HandleFunc("GET /ui.js", s.serveWebFile("ui.js"))
+		mux.HandleFunc("GET /app.js", s.serveWebFile("app.js"))
+		mux.HandleFunc("GET /settings.js", s.serveWebFile("settings.js"))
+		mux.HandleFunc("GET /watch.js", s.serveWebFile("watch.js"))
+		mux.HandleFunc("GET /style.css", s.serveWebFile("style.css"))
 	}
 	return withCORS(mux)
+}
+
+func (s *Server) serveWebFile(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFileFS(w, r, s.WebFS, name)
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -138,36 +152,67 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 
 // parseSearchQuery reads the parameters shared by the buffered and streaming
 // search endpoints.
-func (s *Server) parseSearchQuery(r *http.Request) (query string, wait time.Duration, limit int) {
-	query = r.URL.Query().Get("q")
+func (s *Server) parseSearchQuery(r *http.Request) (string, engine.SearchOpts) {
+	q := r.URL.Query()
+	query := q.Get("q")
 	if query == "" {
-		query = r.URL.Query().Get("query")
+		query = q.Get("query")
 	}
 
-	wait = 15 * time.Second
+	opts := engine.SearchOpts{
+		Wait: 15 * time.Second,
+		Mode: engine.ParseSearchMode(q.Get("mode")),
+	}
 	s.mu.RLock()
 	if s.App != nil && s.App.DefaultWait > 0 {
-		wait = s.App.DefaultWait
+		opts.Wait = s.App.DefaultWait
 	}
 	s.mu.RUnlock()
 
-	if v := r.URL.Query().Get("wait"); v != "" {
+	if v := q.Get("wait"); v != "" {
 		if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
-			wait = time.Duration(sec) * time.Second
+			opts.Wait = time.Duration(sec) * time.Second
 		}
 	}
-	if v := r.URL.Query().Get("limit"); v != "" {
+	if v := q.Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
-			limit = n
+			opts.Limit = n
 		}
 	}
-	return strings.TrimSpace(query), wait, limit
+	if v := q.Get("min_size"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			opts.MinSize = n
+		}
+	}
+	if v := q.Get("max_size"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			opts.MaxSize = n
+		}
+	}
+	if v := q.Get("min_sources"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			opts.MinSources = n
+		}
+	}
+	if v := q.Get("min_complete_sources"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			opts.MinCompleteSources = n
+		}
+	}
+	opts.FileType = strings.TrimSpace(q.Get("file_type"))
+	opts.Extension = strings.TrimSpace(q.Get("extension"))
+	if v := strings.ToLower(strings.TrimSpace(q.Get("strict"))); v == "1" || v == "true" || v == "yes" {
+		opts.Strict = true
+	}
+	return strings.TrimSpace(query), opts
 }
 
 // searchErrorCode maps engine errors onto HTTP status codes.
 func searchErrorCode(err error) int {
 	switch {
-	case errors.Is(err, engine.ErrEmptyQuery):
+	case errors.Is(err, engine.ErrEmptyQuery), errors.Is(err, engine.ErrQueryTooLong):
+		return http.StatusBadRequest
+	case errors.Is(err, engine.ErrModeUnavailable):
 		return http.StatusBadRequest
 	case errors.Is(err, engine.ErrBusy):
 		return http.StatusConflict
@@ -183,14 +228,22 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "engine not started"})
 		return
 	}
-	query, wait, limit := s.parseSearchQuery(r)
+	query, opts := s.parseSearchQuery(r)
 
-	resp, err := s.Engine.Search(r.Context(), query, engine.SearchOpts{Wait: wait, Limit: limit})
+	resp, err := s.Engine.Search(r.Context(), query, opts)
 	if err != nil {
 		writeJSON(w, searchErrorCode(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if s.Engine == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "engine not started"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Engine.Diagnostics())
 }
 
 // handleSearchStream serves the same query as handleSearch but pushes partial
@@ -212,7 +265,7 @@ func (s *Server) handleSearchStream(w http.ResponseWriter, r *http.Request) {
 		s.handleSearch(w, r)
 		return
 	}
-	query, wait, limit := s.parseSearchQuery(r)
+	query, opts := s.parseSearchQuery(r)
 	if query == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": engine.ErrEmptyQuery.Error()})
 		return
@@ -240,13 +293,14 @@ func (s *Server) handleSearchStream(w http.ResponseWriter, r *http.Request) {
 
 	if err := send("open", map[string]any{
 		"query":    query,
-		"wait_sec": int(wait / time.Second),
-		"limit":    limit,
+		"mode":     string(opts.Mode),
+		"wait_sec": int(opts.Wait / time.Second),
+		"limit":    opts.Limit,
 	}); err != nil {
 		return
 	}
 
-	resp, err := s.Engine.SearchStream(r.Context(), query, engine.SearchOpts{Wait: wait, Limit: limit},
+	resp, err := s.Engine.SearchStream(r.Context(), query, opts,
 		func(p engine.SearchProgress) error {
 			return send("results", p)
 		})
@@ -454,12 +508,125 @@ func (s *Server) handle115Offline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      okN == len(results) && len(results) > 0,
-		"ok_count": okN,
-		"count":   len(results),
+		"ok":         okN == len(results) && len(results) > 0,
+		"ok_count":   okN,
+		"count":      len(results),
 		"wp_path_id": cfg.WPPathID,
+		"results":    results,
+	})
+}
+
+func (s *Server) handleWatchList(w http.ResponseWriter, r *http.Request) {
+	if s.Watches == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "watch manager not started"})
+		return
+	}
+	list := s.Watches.List()
+	if list == nil {
+		list = []engine.WatchSummary{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"watches": list, "count": len(list)})
+}
+
+func (s *Server) handleWatchAdd(w http.ResponseWriter, r *http.Request) {
+	if s.Watches == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "watch manager not started"})
+		return
+	}
+	var req struct {
+		Query       string `json:"query"`
+		Mode        string `json:"mode"`
+		IntervalSec int    `json:"interval_sec"`
+		WaitSec     int    `json:"wait_sec"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	summary, err := s.Watches.Add(req.Query, req.Mode, req.IntervalSec, req.WaitSec)
+	if err != nil {
+		writeJSON(w, searchErrorCode(err), map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleWatchResults(w http.ResponseWriter, r *http.Request) {
+	if s.Watches == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "watch manager not started"})
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id is required"})
+		return
+	}
+	results, ok := s.Watches.GetResults(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": engine.ErrWatchNotFound.Error()})
+		return
+	}
+	if results == nil {
+		results = []engine.Result{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":      id,
+		"count":   len(results),
 		"results": results,
 	})
+}
+
+func (s *Server) handleWatchRun(w http.ResponseWriter, r *http.Request) {
+	if s.Watches == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "watch manager not started"})
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := s.Watches.Trigger(strings.TrimSpace(req.ID)); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleWatchToggle(w http.ResponseWriter, r *http.Request) {
+	if s.Watches == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "watch manager not started"})
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	summary, err := s.Watches.Toggle(strings.TrimSpace(req.ID), req.Enabled)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleWatchDelete(w http.ResponseWriter, r *http.Request) {
+	if s.Watches == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "watch manager not started"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := s.Watches.Delete(id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func equalStrings(a, b []string) bool {
@@ -486,7 +653,7 @@ func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

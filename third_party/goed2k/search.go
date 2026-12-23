@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/goed2k/core/protocol"
 	kadproto "github.com/goed2k/core/protocol/kad"
@@ -102,6 +103,11 @@ type SearchSnapshot struct {
 	DHTBusy    bool
 	KadKeyword string
 	Error      string
+	// ServerHits counts raw search entries returned per TCP server identifier
+	// (before filtering/dedup) so callers can observe which servers answer.
+	ServerHits map[string]int
+	// GlobalHits counts raw entries received over UDP GlobSearch.
+	GlobalHits int
 }
 
 type SearchHandle struct {
@@ -133,7 +139,7 @@ func (h SearchHandle) Stop() error {
 
 const (
 	// maxKadKeywords caps how many query tokens get fanned out to KAD.
-	maxKadKeywords = 3
+	maxKadKeywords = 5
 )
 
 type searchTask struct {
@@ -167,6 +173,9 @@ type searchTask struct {
 	dhtPending int
 	kadKeyword string
 	errText    string
+	// Diagnostics: raw hit counts by source, never used for result selection.
+	serverHits map[string]int
+	globalHits int
 }
 
 func newSearchTask(id uint32, params SearchParams, startedAt int64) *searchTask {
@@ -211,7 +220,46 @@ func (s *searchTask) snapshot() SearchSnapshot {
 		DHTBusy:    s.dhtBusy,
 		KadKeyword: s.kadKeyword,
 		Error:      s.errText,
+		ServerHits: copyHitMap(s.serverHits),
+		GlobalHits: s.globalHits,
 	}
+}
+
+func copyHitMap(in map[string]int) map[string]int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// noteServerHits accumulates raw entries returned by one TCP server.
+func (s *searchTask) noteServerHits(serverID string, n int) {
+	if n <= 0 {
+		return
+	}
+	if serverID == "" {
+		serverID = "_"
+	}
+	s.mu.Lock()
+	if s.serverHits == nil {
+		s.serverHits = make(map[string]int)
+	}
+	s.serverHits[serverID] += n
+	s.mu.Unlock()
+}
+
+// noteGlobalHits accumulates raw entries received over UDP GlobSearch.
+func (s *searchTask) noteGlobalHits(n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.globalHits += n
+	s.mu.Unlock()
 }
 
 // serverPhaseStarted records that a search request went out to `sent` servers.
@@ -399,9 +447,7 @@ func (s *searchTask) mergeResult(result SearchResult) {
 	defer s.mu.Unlock()
 	key := ResultKey(result)
 	if existing, ok := s.results[key]; ok {
-		if existing.FileName == "" {
-			existing.FileName = result.FileName
-		}
+		existing.FileName = betterSearchFileName(existing.FileName, result.FileName)
 		if existing.FileSize == 0 {
 			existing.FileSize = result.FileSize
 		}
@@ -550,7 +596,7 @@ func pickKadKeywords(query string) []string {
 	seen := make(map[string]struct{}, len(fields))
 	uniq := make([]string, 0, len(fields))
 	for _, field := range fields {
-		if len([]byte(field)) < 3 {
+		if len([]byte(field)) < 2 {
 			continue
 		}
 		if _, ok := seen[field]; ok {
@@ -566,6 +612,47 @@ func pickKadKeywords(query string) []string {
 		uniq = uniq[:maxKadKeywords]
 	}
 	return uniq
+}
+
+// betterSearchFileName picks the richer of two names for the same file hash:
+// valid UTF-8 first, then a recognizable extension, then the longer name.
+func betterSearchFileName(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	av, bv := utf8.ValidString(a), utf8.ValidString(b)
+	if av != bv {
+		if bv {
+			return b
+		}
+		return a
+	}
+	aExt, bExt := hasFileExtension(a), hasFileExtension(b)
+	if aExt != bExt {
+		if bExt {
+			return b
+		}
+		return a
+	}
+	if len(b) > len(a) {
+		return b
+	}
+	return a
+}
+
+func hasFileExtension(name string) bool {
+	i := strings.LastIndex(name, ".")
+	if i < 0 || i >= len(name)-1 {
+		return false
+	}
+	ext := name[i+1:]
+	if len(ext) > 8 || strings.ContainsAny(ext, " /\\") {
+		return false
+	}
+	return true
 }
 
 // pickKadKeyword returns the single best keyword for the publish path, which

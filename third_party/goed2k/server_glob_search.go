@@ -218,6 +218,7 @@ func (s *Session) handleGlobSearchUDP(addr *net.UDPAddr, buf []byte) {
 		hit = true
 	}
 	if hit {
+		task.noteGlobalHits(len(entries))
 		task.noteGlobalHit()
 	}
 	_ = addr

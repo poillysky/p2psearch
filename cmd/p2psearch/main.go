@@ -57,8 +57,12 @@ func main() {
 	}
 	defer eng.Close()
 
+	watchPath := engine.WatchPathForConfig(app.ConfigPath)
+	watches := engine.StartWatchManager(eng, watchPath, log)
+	defer watches.Close()
+
 	var webFS fs.FS = web.FS
-	srv := &api.Server{Engine: eng, App: &app, WebFS: webFS}
+	srv := &api.Server{Engine: eng, App: &app, Watches: watches, WebFS: webFS}
 	httpServer := &http.Server{
 		Addr:              app.HTTPAddr,
 		Handler:           srv.Handler(),

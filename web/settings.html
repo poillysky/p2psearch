@@ -24,17 +24,58 @@
     </a>
     <nav class="topnav-nav" aria-label="主导航">
       <a class="nav-link" href="/">搜索</a>
+      <a class="nav-link" href="/watch">关注</a>
       <a class="nav-link active" href="/settings" aria-current="page">设置</a>
     </nav>
   </header>
 
   <main class="compose compose-settings">
-    <header class="page-head">
-      <h1>设置</h1>
-    </header>
+    <section class="settings-home" id="settingsHome">
+      <header class="page-head">
+        <h1>设置</h1>
+        <p class="lede narrow">选择要修改的分类，进入对应的二级设置页面。</p>
+      </header>
+      <div class="settings-entries">
+        <a class="settings-entry" href="/settings/general" data-section="general">
+          <span class="settings-entry-head">
+            <span class="settings-entry-title">基础与网络</span>
+            <span class="settings-entry-arrow" aria-hidden="true">→</span>
+          </span>
+          <span class="settings-entry-desc">出站代理 · 搜索默认值 · 引擎端口</span>
+        </a>
+        <a class="settings-entry" href="/settings/servers" data-section="servers">
+          <span class="settings-entry-head">
+            <span class="settings-entry-title">服务器连接</span>
+            <span class="settings-entry-arrow" aria-hidden="true">→</span>
+          </span>
+          <span class="settings-entry-desc">优先/备用服务器 · server.met · nodes.dat</span>
+        </a>
+        <a class="settings-entry" href="/settings/offline115" data-section="offline115">
+          <span class="settings-entry-head">
+            <span class="settings-entry-title">115 网盘</span>
+            <span class="settings-entry-arrow" aria-hidden="true">→</span>
+          </span>
+          <span class="settings-entry-desc">Cookie · 离线保存目录</span>
+        </a>
+        <a class="settings-entry" href="/settings/api" data-section="api">
+          <span class="settings-entry-head">
+            <span class="settings-entry-title">API 接入</span>
+            <span class="settings-entry-arrow" aria-hidden="true">→</span>
+          </span>
+          <span class="settings-entry-desc">RexHub API Key 与调用示例</span>
+        </a>
+      </div>
+    </section>
 
-    <form class="settings" id="settingsForm">
-      <fieldset disabled id="settingsFields" class="settings-fields">
+    <section class="settings-detail" id="settingsDetail" hidden>
+      <header class="settings-detail-head">
+        <a class="settings-back" href="/settings">← 返回设置</a>
+        <h1 id="settingsDetailTitle">设置</h1>
+        <p class="lede narrow" id="settingsDetailDesc"></p>
+      </header>
+      <form class="settings" id="settingsForm">
+        <fieldset disabled id="settingsFields" class="settings-fields">
+          <section class="settings-panel" data-panel="general">
         <section class="field-block">
           <h2>出站代理</h2>
           <label for="proxy_url">
@@ -83,7 +124,9 @@
             <label class="check" for="enable_upnp"><input type="checkbox" id="enable_upnp" name="enable_upnp" /> 启用 UPnP</label>
           </div>
         </section>
+          </section>
 
+          <section class="settings-panel" data-panel="servers" hidden>
         <section class="field-block">
           <h2>服务器连接</h2>
           <div class="grid-2">
@@ -181,7 +224,9 @@
             <span class="meta" id="probeMsg" role="status" aria-live="polite"></span>
           </div>
         </section>
+          </section>
 
+          <section class="settings-panel" data-panel="offline115" hidden>
         <section class="field-block">
           <h2>115 网盘离线转存</h2>
           <div class="checks">
@@ -210,6 +255,35 @@
           </div>
           <p class="hint">配置后，搜索结果可一键推送到所选文件夹的离线任务。Cookie 仅保存在本机 config.yaml。</p>
         </section>
+          </section>
+
+          <section class="settings-panel" data-panel="api" hidden>
+        <section class="field-block api-block" id="apiBlock">
+          <h2>API 接入（RexHub）</h2>
+          <p class="hint">RexHub 可通过 API 聚合本服务搜索结果。先生成 API Key，再在 RexHub 侧填写服务地址和 Key。</p>
+          <label for="apiBaseUrl">
+            <span>服务地址</span>
+            <input type="text" id="apiBaseUrl" readonly />
+          </label>
+          <div class="api-key-field">
+            <span class="field-label">API Key</span>
+            <div class="folder-pick-row api-key-row">
+              <input type="password" id="apiKeyValue" readonly placeholder="尚未生成" autocomplete="off" />
+              <button type="button" class="ghost" id="apiKeyToggleBtn">显示</button>
+              <button type="button" class="ghost" id="apiKeyCopyBtn">复制</button>
+              <button type="button" id="apiKeyGenBtn">生成 API Key</button>
+              <button type="button" class="ghost" id="apiKeyClearBtn">清除</button>
+            </div>
+          </div>
+          <div class="api-endpoints">
+            <div class="api-endpoint"><code>GET /api/rexhub/search</code><span>RexHub 范围搜索格式（keyword / page / page_size / sort_type / filter_size / mode）</span></div>
+            <div class="api-endpoint"><code>GET /search/scope</code><span>同上，兼容 RexHub 路径别名</span></div>
+            <div class="api-endpoint"><code>GET /api/rexhub/ping</code><span>连通性测试</span></div>
+          </div>
+          <pre class="api-sample" id="apiSample"></pre>
+          <p class="hint">请求头：<code>X-API-Key: &lt;key&gt;</code> 或 <code>Authorization: Bearer &lt;key&gt;</code>。Key 仅保存在本机 config.yaml。</p>
+        </section>
+          </section>
       </fieldset>
 
       <div class="settings-actions">
@@ -217,6 +291,7 @@
         <span class="meta" id="saveMsg" role="status" aria-live="polite">加载中…</span>
       </div>
     </form>
+    </section>
   </main>
 
   <dialog class="probe-dialog" id="probeDialog" aria-labelledby="probeDialogTitle">
@@ -246,6 +321,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/ui.js"></script>
   <script src="/settings.js"></script>
 </body>
 </html>
