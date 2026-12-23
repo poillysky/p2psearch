@@ -8,7 +8,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>P2P Search</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2314181f'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%232fad9a'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
+  <link rel="apple-touch-icon" href="/assets/logo-192.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -19,7 +20,7 @@
 
   <header class="topnav">
     <a class="brand-mark" href="/" aria-label="P2P Search 首页">
-      <span class="brand-signal" id="brandSignal"></span>
+      <img class="brand-logo" id="brandSignal" src="/assets/logo.svg" alt="" width="26" height="26" />
       <span class="brand-word">P2P Search</span>
     </a>
     <nav class="topnav-nav" aria-label="主导航">
@@ -30,9 +31,8 @@
   </header>
 
   <main class="compose">
-    <section class="hero-search">
+    <section class="hero-search hero-simple">
       <div class="hero-copy">
-        <div class="hero-kicker"><span class="hero-kicker-line" aria-hidden="true"></span>ED2K · KAD 信号检索</div>
         <h1 class="brand-hero">P2P Search</h1>
         <p class="lede">在 ED2K 与 KAD 里找冷门源，复制链接，直达离线。</p>
       </div>
@@ -40,37 +40,35 @@
       <form class="search" id="form" role="search">
         <div class="search-shell">
           <label class="visually-hidden" for="q">搜索关键词</label>
-          <input type="search" id="q" name="q" placeholder="请输入关键词" required autocomplete="off" enterkeyhint="search" />
+          <input type="search" id="q" name="q" placeholder="输入关键词搜索资源…" required autocomplete="off" enterkeyhint="search" />
+          <div class="search-mode-inline">
+            <div class="rex-select" data-rex-select>
+              <input type="hidden" id="searchMode" name="searchMode" value="smart" />
+              <button type="button" class="rex-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="搜索模式">
+                <span class="rex-select-value">智能模式</span>
+                <span class="rex-select-chevron" aria-hidden="true"></span>
+              </button>
+              <div class="rex-select-menu" role="listbox" hidden>
+                <button type="button" role="option" class="rex-select-option" data-value="smart" data-label="智能模式" aria-selected="true">智能（本地 + 全局 + KAD）</button>
+                <button type="button" role="option" class="rex-select-option" data-value="local" data-label="本地服务器" aria-selected="false">本地服务器</button>
+                <button type="button" role="option" class="rex-select-option" data-value="global" data-label="全局 UDP" aria-selected="false">全局 UDP</button>
+                <button type="button" role="option" class="rex-select-option" data-value="kad" data-label="仅 KAD" aria-selected="false">仅 KAD</button>
+              </div>
+            </div>
+          </div>
           <button type="submit" id="btn">搜索</button>
         </div>
       </form>
 
-      <div class="status status-strip" id="status" aria-live="polite">
-        <span class="stat"><span class="dot" id="readyDot"></span><span id="readyText">检测中…</span></span>
-        <span class="stat">KAD <strong id="dhtNodes">-</strong></span>
-        <span class="stat">服务器 <strong id="serverCount">-</strong></span>
-        <span class="stat">ID <strong id="idClass">-</strong></span>
-        <button type="button" class="ghost status-diag" id="diagBtn">诊断</button>
-      </div>
-
-      <div class="search-controls">
-        <div class="control-field">
-          <span>搜索模式</span>
-          <div class="rex-select" data-rex-select>
-            <input type="hidden" id="searchMode" name="searchMode" value="smart" />
-            <button type="button" class="rex-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="搜索模式">
-              <span class="rex-select-value">智能（本地 + 全局 + KAD）</span>
-              <span class="rex-select-chevron" aria-hidden="true"></span>
-            </button>
-            <div class="rex-select-menu" role="listbox" hidden>
-              <button type="button" role="option" class="rex-select-option" data-value="smart" aria-selected="true">智能（本地 + 全局 + KAD）</button>
-              <button type="button" role="option" class="rex-select-option" data-value="local" aria-selected="false">本地服务器</button>
-              <button type="button" role="option" class="rex-select-option" data-value="global" aria-selected="false">全局 UDP</button>
-              <button type="button" role="option" class="rex-select-option" data-value="kad" aria-selected="false">仅 KAD</button>
-            </div>
-          </div>
+      <div class="search-meta">
+        <div class="status status-strip" id="status" aria-live="polite">
+          <span class="stat"><span class="dot" id="readyDot"></span><span id="readyText">检测中…</span></span>
+          <span class="stat">KAD <strong id="dhtNodes">-</strong></span>
+          <span class="stat">服务器 <strong id="serverCount">-</strong></span>
+          <span class="stat">ID <strong id="idClass">-</strong></span>
+          <button type="button" class="ghost status-diag" id="diagBtn">诊断</button>
         </div>
-        <button type="button" class="ghost" id="watchBtn" title="后台定时补搜该关键词并累计结果">关注此词</button>
+        <button type="button" class="ghost watch-quick-btn" id="watchBtn" title="后台定时补搜该关键词并累计结果">关注此词</button>
       </div>
 
       <div class="history-row" id="historyRow" hidden>
@@ -85,6 +83,15 @@
     <section class="results-panel" aria-live="polite" aria-busy="false" id="resultsPanel">
       <div class="results-toolbar" id="resultsToolbar" hidden>
         <p class="results-count" id="resultsCount"></p>
+        <div class="results-toolbar-actions">
+          <button type="button" class="ghost filter-toggle" id="filterToggleBtn" aria-expanded="false" aria-controls="filtersPanel">
+            <span>筛选</span>
+            <span class="filter-badge" id="filterBadge" hidden>0</span>
+          </button>
+          <nav class="pager" id="pager" aria-label="结果分页"></nav>
+        </div>
+      </div>
+      <div class="filters-panel" id="filtersPanel" hidden>
         <div class="results-filters" id="resultsFilters">
           <div class="filter-field">
             <div class="rex-select rex-select--filter" data-rex-select>
@@ -165,7 +172,9 @@
             <input type="checkbox" id="filterStrict" /> 全词
           </label>
         </div>
-        <nav class="pager" id="pager" aria-label="结果分页"></nav>
+        <div class="filters-panel-foot">
+          <button type="button" class="ghost" id="resetFiltersBtn">重置筛选</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table>

@@ -447,6 +447,33 @@ function skeletonRows(n = 5) {
 function hideToolbar() {
   $("resultsToolbar").hidden = true;
   $("resultsCount").classList.remove("is-live");
+  const panel = $("filtersPanel");
+  if (panel) panel.hidden = true;
+  const toggle = $("filterToggleBtn");
+  if (toggle) toggle.setAttribute("aria-expanded", "false");
+}
+
+function activeFilterCount() {
+  let n = 0;
+  if (filterType !== "all") n++;
+  if (filterMinSources > 0) n++;
+  if (filterSize !== "all") n++;
+  if (sortBy !== "default") n++;
+  if (filterExt) n++;
+  if (filterExclude) n++;
+  if (clusterEnabled) n++;
+  if (filterStrict) n++;
+  return n;
+}
+
+function updateFilterBadge() {
+  const badge = $("filterBadge");
+  const toggle = $("filterToggleBtn");
+  if (!badge || !toggle) return;
+  const n = activeFilterCount();
+  badge.hidden = n === 0;
+  badge.textContent = String(n);
+  toggle.classList.toggle("has-filters", n > 0);
 }
 
 function setToolbarVisible(show) {
@@ -656,8 +683,40 @@ function applyResultFilters() {
   filterStrict = !!$("filterStrict")?.checked;
   currentPage = 1;
   expandedClusters.clear();
+  updateFilterBadge();
   if (!liveActive && lastResults.length > 0) renderPage();
 }
+
+$("filterToggleBtn").addEventListener("click", () => {
+  const panel = $("filtersPanel");
+  const toggle = $("filterToggleBtn");
+  if (!panel || !toggle) return;
+  const open = panel.hidden;
+  panel.hidden = !open;
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+});
+
+$("resetFiltersBtn").addEventListener("click", () => {
+  const setSelect = (id, value) => {
+    const input = $(id);
+    if (!input) return;
+    input.value = value;
+    if (window.RexUI) window.RexUI.syncSelect(input);
+  };
+  setSelect("filterType", "all");
+  setSelect("filterMinSources", "0");
+  setSelect("filterSize", "all");
+  setSelect("sortBy", "default");
+  const ext = $("filterExt");
+  if (ext) ext.value = "";
+  const exclude = $("filterExclude");
+  if (exclude) exclude.value = "";
+  const cluster = $("clusterToggle");
+  if (cluster) cluster.checked = false;
+  const strict = $("filterStrict");
+  if (strict) strict.checked = false;
+  applyResultFilters();
+});
 
 $("filterType").addEventListener("change", applyResultFilters);
 $("filterMinSources").addEventListener("change", applyResultFilters);
@@ -1288,6 +1347,7 @@ function init() {
   loadTabs();
   restoreActiveTab();
   renderHistory();
+  updateFilterBadge();
   loadDefaults().then(() => {
     const tab = activeTab();
     if (activeTabId && lastResults.length > 0) {
